@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="300" viewBox="0 0 1000 300" role="img" aria-labelledby="title description">
+  <title id="title">Two ways to find a model in Atelier Models</title>
+  <desc id="description">Browse the catalog or open your prepared selection. Both paths accept direct Hugging Face links. Check the checkpoint license and size, install it, then choose it in the first workflow node.</desc>
+  <rect x="1" y="1" width="998" height="298" rx="24" fill="#121e37" stroke="#425273" stroke-width="2"/>
+
+  <!-- Both choices lead to the same installation steps. -->
+  <g stroke-width="2">
+    <rect x="26" y="25" width="316" height="86" rx="14" fill="#15394a" stroke="#599e9e"/>
+    <rect x="26" y="129" width="316" height="86" rx="14" fill="#302e55" stroke="#857ec8"/>
+  </g>
+  <g font-family="Arial, Helvetica, sans-serif">
+    <circle cx="65" cy="68" r="21" fill="#85ecdb"/>
+    <circle cx="65" cy="172" r="21" fill="#c6bbff"/>
+    <g font-size="24" fill="#121e37" font-weight="700" text-anchor="middle">
+      <text x="65" y="76">B</text>
+      <text x="65" y="180">A</text>
+    </g>
+    <g font-size="23" fill="#f6f9ff" font-weight="700">
+      <text x="101" y="62">Show catalog</text>
+      <text x="101" y="166">Prepared selection</text>
+    </g>
+    <g font-size="20" fill="#d4e2f5">
+      <text x="101" y="90">Filter by folder</text>
+      <text x="101" y="194">Find a file on your list</text>
+    </g>
+  </g>
+  <g fill="none" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M343 68h16q15 0 15 15v20q0 17 17 17" stroke="#85ecdb"/>
+    <path d="M343 172h16q15 0 15-15v-20q0-17 17-17" stroke="#c6bbff"/>
+    <path d="M391 120h25m-10-10 10 10-10 10M605 120h41m-10-10 10 10-10 10M764 120h41m-10-10 10 10-10 10" stroke="#d4e2f5"/>
+  </g>
+
+  <!-- Review, install, then select manually. -->
+  <g stroke-linecap="round" stroke-linejoin="round">
+    <circle cx="508" cy="77" r="35" fill="#ffce99"/>
+    <path d="M495 57h18l9 9v31h-27zM512 57v11h10m-20 8h13m-13 9h8" stroke="#3b2b35" stroke-width="3.5" fill="none"/>
+    <circle cx="705" cy="77" r="35" fill="#85ecdb"/>
+    <path d="M705 57v26m-11-11 11 11 11-11m-29 12v10h36V84" stroke="#123746" stroke-width="4" fill="none"/>
+    <circle cx="895" cy="77" r="35" fill="#c6bbff"/>
+    <rect x="874" y="62" width="42" height="29" rx="6" fill="none" stroke="#272350" stroke-width="3.5"/>
+    <path d="M884 76l7 7 14-14" stroke="#272350" stroke-width="4" fill="none"/>
+  </g>
+  <g font-family="Arial, Helvetica, sans-serif" text-anchor="middle">
+    <g fill="#f6f9ff" font-size="24" font-weight="700">
+      <text x="508" y="149">Check the file</text>
+      <text x="705" y="149">Install</text>
+      <text x="895" y="149">Select it</text>
+    </g>
+    <g fill="#c6d6ef" font-size="20">
+      <text x="508" y="179">License and size</text>
+      <text x="705" y="179">Wait for verification</text>
+      <text x="895" y="179">In node 1</text>
+    </g>
+  </g>
+
+  <path d="M27 237H973" stroke="#45587b" stroke-width="1.5"/>
+  <g transform="translate(158 267) rotate(-35)" fill="none" stroke="#85ecdb" stroke-width="3" stroke-linecap="round">
+    <path d="M-5-7h-5a7 7 0 0 0 0 14h5M5-7h5a7 7 0 0 1 0 14H5M-7 0H7"/>
+  </g>
+  <text x="188" y="274" font-family="Arial, Helvetica, sans-serif" font-size="21" fill="#e1e9ff">Both paths also accept a <tspan fill="#85ecdb" font-weight="700">Direct Hugging Face link</tspan> to a checkpoint.</text>
+</svg>

@@ -1,0 +1,48 @@
+# Private builds and recovery copies
+ComfyUI.local.ipynb
+ComfyUI.local.*.ipynb
+models.local.json
+models.local.*.json
+/.atelier-*
+.ipynb_checkpoints/
+
+# Local credentials and Python environments
+.env
+.env.*
+!.env.example
+/.secrets
+/secrets.json
+/credentials.json
+/.netrc
+.venv/
+/venv/
+
+# Local sessions, model downloads and transfer records
+/AtelierImages/
+/ComfyUI/
+/input/
+/output/
+/user/
+/downloads/
+/models/
+/checkpoints/
+/model-list.json
+*.ckpt
+*.pt
+*.pth
+*.safetensors
+*.safetensors.part
+*.safetensors.part.aria2
+*.safetensors.aria2
+*.safetensors.source.json
+.resume-*/
+
+# Caches and test results
+.cache/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
