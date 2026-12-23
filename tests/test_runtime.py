@@ -73,7 +73,8 @@ def test_one_proxy_exact_origin_and_reuse(rt, monkeypatch, tmp_path, proxy, orig
     monkeypatch.setattr(server, "_send_config", send)
     for _ in range(2):
         assert server.start(tmp_path, tmp_path, resolve, cpu=False, **PARAMS) == proxy
-    resolve.assert_called_once_with("google.colab.kernel.proxyPort(8188)")
+    resolve.assert_called_once_with(
+        "google.colab.kernel.accessAllowed ? google.colab.kernel.proxyPort(8188, {cache: false}) : null")
     spawn.assert_called_once()
     cmd = spawn.call_args.args[0]
     assert cmd[cmd.index("--listen") + 1] == "127.0.0.1"
@@ -90,6 +91,60 @@ def test_one_proxy_exact_origin_and_reuse(rt, monkeypatch, tmp_path, proxy, orig
     server.stop()
     proc.terminate.assert_called_once()
     proc.kill.assert_not_called()
+
+
+@pytest.mark.parametrize("reply", [None, "https://*", "https://proxy.invalid/?private=1"])
+def test_refused_or_invalid_proxy_never_launches(rt, monkeypatch, tmp_path, reply):
+    server = rt.Server(port=9001)
+    monkeypatch.setattr(server, "_check_port", Mock())
+    spawn = Mock()
+    monkeypatch.setattr(rt.subprocess, "Popen", spawn)
+    resolve = Mock(return_value=reply)
+    with pytest.raises(ValueError, match="^Invalid Colab proxy address[.]$"):
+        server.start(tmp_path, tmp_path, resolve, cpu=True, **PARAMS)
+    resolve.assert_called_once_with(
+        "google.colab.kernel.accessAllowed ? google.colab.kernel.proxyPort(9001, {cache: false}) : null")
+    assert server.proxy is None and not server.running()
+    spawn.assert_not_called()
+
+
+def test_window_resolves_separately_and_preserves_exact_origin(rt):
+    server = rt.Server(port=9001)
+    server.process = Mock()
+    server.process.poll.return_value = None
+    server.proxy = "https://Private.invalid:8443/"
+    resolve = Mock(return_value="https://private.invalid:8443")
+    assert server.window_url(resolve) == "https://private.invalid:8443/"
+    resolve.assert_called_once_with(
+        "google.colab.kernel.accessAllowed ? google.colab.kernel.proxyPort(9001) : null")
+    for reply in (None, "https://private.invalid", "https://private.invalid:8443/path",
+                  "https://other.invalid:8443/"):
+        with pytest.raises((ValueError, rt.LaunchError)):
+            server.window_url(lambda _: reply)
+    assert server.proxy == "https://Private.invalid:8443/"
+
+
+@pytest.mark.parametrize(("proxy", "exit_code"), [
+    (None, None), ("http://private.invalid/", None), ("https://private.invalid/", 1)
+])
+def test_window_needs_a_live_server_with_a_valid_proxy(rt, proxy, exit_code):
+    server = rt.Server()
+    server.proxy = proxy
+    server.process = Mock()
+    server.process.poll.return_value = exit_code
+    resolve = Mock()
+    with pytest.raises((ValueError, rt.LaunchError)):
+        server.window_url(resolve)
+    resolve.assert_not_called()
+
+
+def test_window_refuses_if_server_exits_during_resolution(rt):
+    server = rt.Server()
+    server.proxy = "https://private.invalid/"
+    server.process = Mock()
+    server.process.poll.side_effect = [None, 1]
+    with pytest.raises(rt.LaunchError):
+        server.window_url(lambda _: server.proxy)
 
 
 def test_occupied_port_is_not_ours(rt, tmp_path):

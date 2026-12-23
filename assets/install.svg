@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1000" height="300" viewBox="0 0 1000 300" role="img" aria-labelledby="title description">
-  <title id="title">Two ways to find a model in Atelier Models</title>
-  <desc id="description">Browse the catalog or open your prepared selection. Both paths accept direct Hugging Face links. Check the checkpoint license and size, install it, then choose it in the first workflow node.</desc>
+  <title id="title">Advanced setup for the two original workflows</title>
+  <desc id="description">Choose a prepared file, a catalog entry or a direct link. Check the checkpoint license and size, install it, then choose it in the first workflow node.</desc>
   <rect x="1" y="1" width="998" height="298" rx="24" fill="#121e37" stroke="#425273" stroke-width="2"/>
 
   <!-- Both choices lead to the same installation steps. -->
@@ -12,16 +12,16 @@
     <circle cx="65" cy="68" r="21" fill="#85ecdb"/>
     <circle cx="65" cy="172" r="21" fill="#c6bbff"/>
     <g font-size="24" fill="#121e37" font-weight="700" text-anchor="middle">
-      <text x="65" y="76">B</text>
-      <text x="65" y="180">A</text>
+      <text x="65" y="76">A</text>
+      <text x="65" y="180">B</text>
     </g>
     <g font-size="23" fill="#f6f9ff" font-weight="700">
-      <text x="101" y="62">Show catalog</text>
-      <text x="101" y="166">Prepared selection</text>
+      <text x="101" y="62">Prepared selection</text>
+      <text x="101" y="166">Show catalog</text>
     </g>
     <g font-size="20" fill="#d4e2f5">
-      <text x="101" y="90">Filter by folder</text>
-      <text x="101" y="194">Find a file on your list</text>
+      <text x="101" y="90">Find a file on your list</text>
+      <text x="101" y="194">Filter by folder</text>
     </g>
   </g>
   <g fill="none" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round">
@@ -57,5 +57,5 @@
   <g transform="translate(158 267) rotate(-35)" fill="none" stroke="#85ecdb" stroke-width="3" stroke-linecap="round">
     <path d="M-5-7h-5a7 7 0 0 0 0 14h5M5-7h5a7 7 0 0 1 0 14H5M-7 0H7"/>
   </g>
-  <text x="188" y="274" font-family="Arial, Helvetica, sans-serif" font-size="21" fill="#e1e9ff">Both paths also accept a <tspan fill="#85ecdb" font-weight="700">Direct Hugging Face link</tspan> to a checkpoint.</text>
+  <text x="188" y="274" font-family="Arial, Helvetica, sans-serif" font-size="21" fill="#e1e9ff">Or use a <tspan fill="#85ecdb" font-weight="700">Direct Hugging Face link</tspan> to a checkpoint.</text>
 </svg>

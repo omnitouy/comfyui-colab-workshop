@@ -1,0 +1,421 @@
+{
+  "id": "edit-flux2-klein-4b",
+  "task": "edit",
+  "name": "FLUX.2 Klein 4B FP8 (distilled)",
+  "description": "Edit your image with a written instruction in four sampling steps.",
+  "requirements": "Allow 13 GB of disk space for the files and check available RAM and GPU memory before running.",
+  "files": [
+    {
+      "type": "diffusion_models",
+      "repo": "black-forest-labs/FLUX.2-klein-4b-fp8",
+      "revision": "5b4408e59397a4a37ccb46afe426d8ed86379441",
+      "file": "flux-2-klein-4b-fp8.safetensors",
+      "size": 4070624520,
+      "sha256": "97ed34fe0567e436200f2faee3939b88f2b5d99f8af2a4dc16532c4245c0ccb6"
+    },
+    {
+      "type": "text_encoders",
+      "repo": "Comfy-Org/Flux-2-Klein-4B",
+      "revision": "5b3abca5c0dc1ecd4eaf3340868d09063fc1c965",
+      "file": "split_files/text_encoders/qwen_3_4b.safetensors",
+      "size": 8044982048,
+      "sha256": "6c671498573ac2f7a5501502ccce8d2b08ea6ca2f661c458e708f36b36edfc5a"
+    },
+    {
+      "type": "vae",
+      "repo": "Comfy-Org/Flux-2-Klein-4B",
+      "revision": "5b3abca5c0dc1ecd4eaf3340868d09063fc1c965",
+      "file": "split_files/vae/flux2-vae.safetensors",
+      "size": 336211292,
+      "sha256": "868fe7b343cc8f3a19dbcfcafbc3d5f888802be3f89bd81b65b3621a066ce8f3"
+    }
+  ],
+  "workflow": {
+    "last_node_id": 19,
+    "last_link_id": 25,
+    "nodes": [
+      {
+        "id": 1,
+        "type": "UNETLoader",
+        "title": "FLUX.2 Klein 4B · Distilled model",
+        "pos": [465, 85],
+        "size": [385, 110],
+        "flags": {},
+        "order": 0,
+        "mode": 0,
+        "inputs": [],
+        "outputs": [
+          { "name": "MODEL", "type": "MODEL", "links": [11], "slot_index": 0 }
+        ],
+        "properties": { "Node name for S&R": "UNETLoader" },
+        "widgets_values": ["flux-2-klein-4b-fp8.safetensors", "default"]
+      },
+      {
+        "id": 2,
+        "type": "CLIPLoader",
+        "title": "Qwen 3 · Text encoder for Klein",
+        "pos": [30, 85],
+        "size": [365, 145],
+        "flags": {},
+        "order": 1,
+        "mode": 0,
+        "inputs": [],
+        "outputs": [
+          { "name": "CLIP", "type": "CLIP", "links": [5], "slot_index": 0 }
+        ],
+        "properties": { "Node name for S&R": "CLIPLoader" },
+        "widgets_values": ["qwen_3_4b.safetensors", "flux2", "default"]
+      },
+      {
+        "id": 3,
+        "type": "VAELoader",
+        "title": "FLUX.2 image VAE",
+        "pos": [30, 1010],
+        "size": [365, 75],
+        "flags": {},
+        "order": 2,
+        "mode": 0,
+        "inputs": [],
+        "outputs": [
+          { "name": "VAE", "type": "VAE", "links": [3, 24], "slot_index": 0 }
+        ],
+        "properties": { "Node name for S&R": "VAELoader" },
+        "widgets_values": ["flux2-vae.safetensors"]
+      },
+      {
+        "id": 4,
+        "type": "LoadImage",
+        "title": "1 · Upload an image",
+        "pos": [30, 320],
+        "size": [365, 355],
+        "flags": {},
+        "order": 3,
+        "mode": 0,
+        "inputs": [],
+        "outputs": [
+          { "name": "IMAGE", "type": "IMAGE", "links": [1], "slot_index": 0 },
+          { "name": "MASK", "type": "MASK", "links": [], "slot_index": 1 }
+        ],
+        "properties": { "Node name for S&R": "LoadImage" },
+        "widgets_values": [""]
+      },
+      {
+        "id": 5,
+        "type": "ImageScaleToTotalPixels",
+        "title": "Fit to 1 MP without cropping",
+        "pos": [30, 770],
+        "size": [365, 145],
+        "flags": {},
+        "order": 4,
+        "mode": 0,
+        "inputs": [
+          { "name": "image", "type": "IMAGE", "link": 1 }
+        ],
+        "outputs": [
+          { "name": "IMAGE", "type": "IMAGE", "links": [2, 4], "slot_index": 0 }
+        ],
+        "properties": { "Node name for S&R": "ImageScaleToTotalPixels" },
+        "widgets_values": ["area", 1, 16]
+      },
+      {
+        "id": 6,
+        "type": "VAEEncode",
+        "title": "Encode one shared reference",
+        "pos": [465, 815],
+        "size": [330, 85],
+        "flags": {},
+        "order": 5,
+        "mode": 0,
+        "inputs": [
+          { "name": "pixels", "type": "IMAGE", "link": 2 },
+          { "name": "vae", "type": "VAE", "link": 3 }
+        ],
+        "outputs": [
+          { "name": "LATENT", "type": "LATENT", "links": [8, 10], "slot_index": 0 }
+        ],
+        "properties": { "Node name for S&R": "VAEEncode" },
+        "widgets_values": []
+      },
+      {
+        "id": 7,
+        "type": "GetImageSize",
+        "title": "Read the resized dimensions",
+        "pos": [920, 955],
+        "size": [300, 100],
+        "flags": {},
+        "order": 6,
+        "mode": 0,
+        "inputs": [
+          { "name": "image", "type": "IMAGE", "link": 4 }
+        ],
+        "outputs": [
+          { "name": "width", "type": "INT", "links": [14, 16], "slot_index": 0 },
+          { "name": "height", "type": "INT", "links": [15, 17], "slot_index": 1 },
+          { "name": "batch_size", "type": "INT", "links": [], "slot_index": 2 }
+        ],
+        "properties": { "Node name for S&R": "GetImageSize" },
+        "widgets_values": []
+      },
+      {
+        "id": 8,
+        "type": "CLIPTextEncode",
+        "title": "2 · Write the change you want",
+        "pos": [465, 315],
+        "size": [385, 220],
+        "flags": {},
+        "order": 7,
+        "mode": 0,
+        "inputs": [
+          { "name": "clip", "type": "CLIP", "link": 5 }
+        ],
+        "outputs": [
+          { "name": "CONDITIONING", "type": "CONDITIONING", "links": [6, 7], "slot_index": 0 }
+        ],
+        "properties": { "Node name for S&R": "CLIPTextEncode" },
+        "widgets_values": [""]
+      },
+      {
+        "id": 9,
+        "type": "ConditioningZeroOut",
+        "title": "No negative prompt needed",
+        "pos": [465, 625],
+        "size": [330, 65],
+        "flags": {},
+        "order": 8,
+        "mode": 0,
+        "inputs": [
+          { "name": "conditioning", "type": "CONDITIONING", "link": 6 }
+        ],
+        "outputs": [
+          { "name": "CONDITIONING", "type": "CONDITIONING", "links": [9], "slot_index": 0 }
+        ],
+        "properties": { "Node name for S&R": "ConditioningZeroOut" },
+        "widgets_values": []
+      },
+      {
+        "id": 10,
+        "type": "ReferenceLatent",
+        "title": "Reference for the instruction",
+        "pos": [920, 315],
+        "size": [300, 85],
+        "flags": {},
+        "order": 9,
+        "mode": 0,
+        "inputs": [
+          { "name": "conditioning", "type": "CONDITIONING", "link": 7 },
+          { "name": "latent", "type": "LATENT", "link": 8 }
+        ],
+        "outputs": [
+          { "name": "CONDITIONING", "type": "CONDITIONING", "links": [12], "slot_index": 0 }
+        ],
+        "properties": { "Node name for S&R": "ReferenceLatent" },
+        "widgets_values": []
+      },
+      {
+        "id": 11,
+        "type": "ReferenceLatent",
+        "title": "Reference for the empty prompt",
+        "pos": [920, 575],
+        "size": [300, 85],
+        "flags": {},
+        "order": 10,
+        "mode": 0,
+        "inputs": [
+          { "name": "conditioning", "type": "CONDITIONING", "link": 9 },
+          { "name": "latent", "type": "LATENT", "link": 10 }
+        ],
+        "outputs": [
+          { "name": "CONDITIONING", "type": "CONDITIONING", "links": [13], "slot_index": 0 }
+        ],
+        "properties": { "Node name for S&R": "ReferenceLatent" },
+        "widgets_values": []
+      },
+      {
+        "id": 12,
+        "type": "CFGGuider",
+        "title": "Guide the edit",
+        "pos": [1290, 315],
+        "size": [320, 135],
+        "flags": {},
+        "order": 11,
+        "mode": 0,
+        "inputs": [
+          { "name": "model", "type": "MODEL", "link": 11 },
+          { "name": "positive", "type": "CONDITIONING", "link": 12 },
+          { "name": "negative", "type": "CONDITIONING", "link": 13 }
+        ],
+        "outputs": [
+          { "name": "GUIDER", "type": "GUIDER", "links": [19], "slot_index": 0 }
+        ],
+        "properties": { "Node name for S&R": "CFGGuider" },
+        "widgets_values": [1]
+      },
+      {
+        "id": 13,
+        "type": "RandomNoise",
+        "title": "Seed for each run",
+        "pos": [1290, 85],
+        "size": [320, 110],
+        "flags": {},
+        "order": 12,
+        "mode": 0,
+        "inputs": [],
+        "outputs": [
+          { "name": "NOISE", "type": "NOISE", "links": [18], "slot_index": 0 }
+        ],
+        "properties": { "Node name for S&R": "RandomNoise" },
+        "widgets_values": [0, "randomize"]
+      },
+      {
+        "id": 14,
+        "type": "KSamplerSelect",
+        "title": "Sampling method",
+        "pos": [1290, 545],
+        "size": [320, 75],
+        "flags": {},
+        "order": 13,
+        "mode": 0,
+        "inputs": [],
+        "outputs": [
+          { "name": "SAMPLER", "type": "SAMPLER", "links": [20], "slot_index": 0 }
+        ],
+        "properties": { "Node name for S&R": "KSamplerSelect" },
+        "widgets_values": ["euler"]
+      },
+      {
+        "id": 15,
+        "type": "Flux2Scheduler",
+        "title": "Four steps at the image size",
+        "pos": [1290, 715],
+        "size": [320, 150],
+        "flags": {},
+        "order": 14,
+        "mode": 0,
+        "inputs": [
+          { "name": "width", "type": "INT", "widget": { "name": "width" }, "link": 14 },
+          { "name": "height", "type": "INT", "widget": { "name": "height" }, "link": 15 }
+        ],
+        "outputs": [
+          { "name": "SIGMAS", "type": "SIGMAS", "links": [21], "slot_index": 0 }
+        ],
+        "properties": { "Node name for S&R": "Flux2Scheduler" },
+        "widgets_values": [4, 1024, 1024]
+      },
+      {
+        "id": 16,
+        "type": "EmptyFlux2LatentImage",
+        "title": "Match the reference dimensions",
+        "pos": [1290, 965],
+        "size": [320, 150],
+        "flags": {},
+        "order": 15,
+        "mode": 0,
+        "inputs": [
+          { "name": "width", "type": "INT", "widget": { "name": "width" }, "link": 16 },
+          { "name": "height", "type": "INT", "widget": { "name": "height" }, "link": 17 }
+        ],
+        "outputs": [
+          { "name": "LATENT", "type": "LATENT", "links": [22], "slot_index": 0 }
+        ],
+        "properties": { "Node name for S&R": "EmptyFlux2LatentImage" },
+        "widgets_values": [1024, 1024, 1]
+      },
+      {
+        "id": 17,
+        "type": "SamplerCustomAdvanced",
+        "title": "Apply the instruction",
+        "pos": [1680, 315],
+        "size": [320, 155],
+        "flags": {},
+        "order": 16,
+        "mode": 0,
+        "inputs": [
+          { "name": "noise", "type": "NOISE", "link": 18 },
+          { "name": "guider", "type": "GUIDER", "link": 19 },
+          { "name": "sampler", "type": "SAMPLER", "link": 20 },
+          { "name": "sigmas", "type": "SIGMAS", "link": 21 },
+          { "name": "latent_image", "type": "LATENT", "link": 22 }
+        ],
+        "outputs": [
+          { "name": "output", "type": "LATENT", "links": [23], "slot_index": 0 },
+          { "name": "denoised_output", "type": "LATENT", "links": [], "slot_index": 1 }
+        ],
+        "properties": { "Node name for S&R": "SamplerCustomAdvanced" },
+        "widgets_values": []
+      },
+      {
+        "id": 18,
+        "type": "VAEDecode",
+        "title": "Decode the result",
+        "pos": [1680, 875],
+        "size": [320, 85],
+        "flags": {},
+        "order": 17,
+        "mode": 0,
+        "inputs": [
+          { "name": "samples", "type": "LATENT", "link": 23 },
+          { "name": "vae", "type": "VAE", "link": 24 }
+        ],
+        "outputs": [
+          { "name": "IMAGE", "type": "IMAGE", "links": [25], "slot_index": 0 }
+        ],
+        "properties": { "Node name for S&R": "VAEDecode" },
+        "widgets_values": []
+      },
+      {
+        "id": 19,
+        "type": "PreviewImage",
+        "title": "3 · Click Run, then right-click to save",
+        "pos": [2070, 315],
+        "size": [445, 550],
+        "flags": {},
+        "order": 18,
+        "mode": 0,
+        "inputs": [
+          { "name": "images", "type": "IMAGE", "link": 25 }
+        ],
+        "outputs": [
+          { "name": "images", "type": "IMAGE", "links": [], "slot_index": 0 }
+        ],
+        "properties": { "Node name for S&R": "PreviewImage" },
+        "widgets_values": []
+      }
+    ],
+    "links": [
+      [1, 4, 0, 5, 0, "IMAGE"],
+      [2, 5, 0, 6, 0, "IMAGE"],
+      [3, 3, 0, 6, 1, "VAE"],
+      [4, 5, 0, 7, 0, "IMAGE"],
+      [5, 2, 0, 8, 0, "CLIP"],
+      [6, 8, 0, 9, 0, "CONDITIONING"],
+      [7, 8, 0, 10, 0, "CONDITIONING"],
+      [8, 6, 0, 10, 1, "LATENT"],
+      [9, 9, 0, 11, 0, "CONDITIONING"],
+      [10, 6, 0, 11, 1, "LATENT"],
+      [11, 1, 0, 12, 0, "MODEL"],
+      [12, 10, 0, 12, 1, "CONDITIONING"],
+      [13, 11, 0, 12, 2, "CONDITIONING"],
+      [14, 7, 0, 15, 0, "INT"],
+      [15, 7, 1, 15, 1, "INT"],
+      [16, 7, 0, 16, 0, "INT"],
+      [17, 7, 1, 16, 1, "INT"],
+      [18, 13, 0, 17, 0, "NOISE"],
+      [19, 12, 0, 17, 1, "GUIDER"],
+      [20, 14, 0, 17, 2, "SAMPLER"],
+      [21, 15, 0, 17, 3, "SIGMAS"],
+      [22, 16, 0, 17, 4, "LATENT"],
+      [23, 17, 0, 18, 0, "LATENT"],
+      [24, 3, 0, 18, 1, "VAE"],
+      [25, 18, 0, 19, 0, "IMAGE"]
+    ],
+    "groups": [],
+    "config": {},
+    "extra": {
+      "ds": {
+        "scale": 0.48,
+        "offset": [25, 8]
+      }
+    },
+    "version": 0.4
+  }
+}

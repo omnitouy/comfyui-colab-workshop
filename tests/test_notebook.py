@@ -2,7 +2,9 @@
 
 import ast
 import json
+import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import subprocess
@@ -32,7 +34,7 @@ def build(root, *args, success=True):
 
 @pytest.fixture
 def project(tmp_path):
-    for directory in ("colab", "workflows"):
+    for directory in ("colab", "workflows", "presets"):
         shutil.copytree(ROOT / directory, tmp_path / directory)
     (tmp_path / "models.json").write_bytes(b"[]\n")
     return tmp_path
@@ -41,10 +43,9 @@ def project(tmp_path):
 @pytest.mark.skipif(not shutil.which("git"), reason="Git is required to exercise checkout")
 @pytest.mark.parametrize("autocrlf", ["true", "false"])
 def test_checkout_preserves_notebook_and_inputs(project, autocrlf):
-    import os
-
     # Create an isolated repository even when running from a source archive.
     build(project)
+    assert (project / PUBLIC).read_bytes() == (ROOT / PUBLIC).read_bytes()
     attributes = ROOT / ".gitattributes"
     if attributes.exists():
         shutil.copy(attributes, project)
@@ -60,10 +61,94 @@ def test_checkout_preserves_notebook_and_inputs(project, autocrlf):
     git("checkout-index", "--all", "--prefix=checkout/")
     checkout = project / "checkout"
     build(checkout, "--check")
-    for folder in ("colab", "workflows"):
+    for folder in ("colab", "workflows", "presets"):
         for path in (checkout / folder).rglob("*"):
             if path.suffix in {".py", ".js", ".md", ".json"}:
                 assert b"\r" not in path.read_bytes(), path
+
+
+def test_tracked_copy_and_existing_personalization(tmp_path):
+    # Reproduce a distribution from tracked worktree files, excluding any private pair.
+    if (ROOT / ".git").exists():
+        names = subprocess.check_output(["git", "ls-files", "-z"], cwd=ROOT, timeout=15)
+        paths = [ROOT / os.fsdecode(name) for name in names.split(b"\0") if name]
+    else:
+        paths = [ROOT / PUBLIC, ROOT / "models.json", *(ROOT / "colab").rglob("*"),
+                 *(ROOT / "workflows").rglob("*"), *(ROOT / "presets").rglob("*")]
+    for path in paths:
+        if path.is_file():
+            dest = tmp_path / path.relative_to(ROOT)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, dest)
+    build(tmp_path, "--check")
+    manifest = tmp_path / "models.json"
+    manifest.write_bytes(SELECTION)
+    build(tmp_path, "--local")
+    build(tmp_path, "--check")
+    previous = [(tmp_path / name).read_bytes() for name in (BACKUP, PERSONAL)]
+    assert previous[0] == SELECTION
+    for data in (previous[1], (tmp_path / PUBLIC).read_bytes()):
+        check_payload(tmp_path, nbformat.reads(data.decode(), as_version=4).cells[-1].source)
+    other = SELECTION.replace(b"choice", b"second")
+    manifest.write_bytes(other)
+    for args in (["--check"], ["--local"]):
+        build(tmp_path, *args, success=False)
+        assert manifest.read_bytes() == other
+        assert [(tmp_path / name).read_bytes() for name in (BACKUP, PERSONAL)] == previous
+
+
+def check_payload(project, source):
+    assignments = {node.targets[0].id: node.value for node in ast.parse(source).body
+                   if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)}
+    files = ast.literal_eval(assignments["EXTENSION_FILES"])
+    script = files["web/models.js"]
+    encoded, = re.findall(r"^const presets = JSON.parse\((.*)\);$", script, re.M)
+    choices = json.loads(json.loads(encoded))
+    expected = {p.stem: json.loads(p.read_bytes()) for p in (project / "presets").glob("*/*.json")}
+    assert len(choices) == len(expected) == 9
+    assert {p["id"]: p for p in choices} == expected
+    for index, first in enumerate(("create-sdxl", "edit-flux2-klein-4b", "video-wan-2-2-5b")):
+        assert choices[index * 3]["id"] == first
+    data = json.dumps(choices, separators=(",", ":"), allow_nan=False).replace("<", r"\u003c")
+    original = (project / "colab/extension/web/models.js").read_text()
+    assert files == {
+        "__init__.py": (project / "colab/extension/__init__.py").read_text(),
+        "web/models.js": original.replace('const presets = JSON.parse("[]");',
+                                          f"const presets = JSON.parse({json.dumps(data)});"),
+        "models.py": (project / "colab/models.py").read_text(),
+    }
+    assert (project / "colab/tunnel.py").read_text().strip() in source
+    assert set(ast.literal_eval(assignments["WORKFLOWS"])) == {"text-to-image.json", "image-to-image.json"}
+
+
+def test_guides_and_public_links():
+    base = "https://github.com/omnitouy/comfyui-colab-workshop"
+    colab = "https://colab.research.google.com/github/omnitouy/comfyui-colab-workshop/blob/main/ComfyUI.ipynb"
+    readme = (ROOT / "README.md").read_text()
+    assert readme.index("Before you start") < readme.index(colab) < readme.index("## Keep an AI assistant")
+    assert "git clone " + base + ".git" in readme
+    assert "https://raw.githubusercontent.com/omnitouy/comfyui-colab-workshop/main/ComfyUI.ipynb" in readme
+    for path in ("README.md", "README-AGENTS.md", "GUIDE.md", "colab/guide.md"):
+        source = (ROOT / path).read_text()
+        start = source[:1550]
+        for cue in ("Before you start", "Google AI", "positive compute unit balance", "GPU",
+                    "6.5 GiB", "VRAM", "computer", "Drive", "split screen"):
+            assert cue in start, (path, cue)
+        assert "Try opening in a new tab" not in source
+        if path != "README.md":
+            for cue in ("Enable protected Cloudflare tab", "Stop external access", "File → Export",
+                        "File → Open", "/blob/", "/resolve/", "?download=true"):
+                assert cue in source, (path, cue)
+    for path in ("AGENTS.md", "README.md", "README-AGENTS.md", "GUIDE.md", "DEPENDENCIES.md"):
+        for link in re.findall(r"\]\(([^)]+)\)", (ROOT / path).read_text()):
+            if link.startswith("https://"):
+                continue
+            name, _, anchor = link.partition("#")
+            target = ROOT / (name or path)
+            assert target.exists(), (path, link)
+            if anchor:
+                headings = re.findall(r"^#+ (.+)$", target.read_text(), re.M)
+                assert anchor in {re.sub(r"[^\w -]", "", h.lower()).replace(" ", "-") for h in headings}, link
 
 
 def test_reproducible_public_notebook(project):
@@ -84,29 +169,66 @@ def test_reproducible_public_notebook(project):
             assert all(alias.name.split(".")[0] != "torch" for alias in node.names)
         if isinstance(node, ast.ImportFrom):
             assert (node.module or "").split(".")[0] != "torch"
-    for name in ("runtime.py", "panel.py"):
+    for name in ("runtime.py", "tunnel.py", "panel.py"):
         assert (project / "colab" / name).read_text().strip() in code[0].source
-    assignments = {node.targets[0].id: node.value for node in ast.parse(code[0].source).body
-                   if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)}
-    assert ast.literal_eval(assignments["EXTENSION_FILES"]) == {
-        "__init__.py": (project / "colab/extension/__init__.py").read_text(),
-        "web/models.js": (project / "colab/extension/web/models.js").read_text(),
-        "models.py": (project / "colab/models.py").read_text(),
-    }
+    check_payload(project, code[0].source)
     assert "SELECTION = []" in code[0].source
     guide = document.cells[0].source
+    assert guide == (project / "colab/guide.md").read_text()
     for term in ("Settings → Subscription", "compute units", "Start ComfyUI",
-                 "Get Started With A Template", "downward arrow", "Atelier Models", "Direct Hugging Face link",
+                 "Get Started with a Template", "downward arrow", "Atelier Models", "Direct Hugging Face link",
+                 "Install all files", "Open workflow", "Create image", "Edit image", "Make video",
                  "checkpoints", "all-in-one checkpoint", "Resume tracking", "Refresh lists",
                  "Workflows", "Fit View", "period key (`.`)", "zoom in",
                  "Stop ComfyUI", "Disconnect and delete runtime"):
         assert term in guide
-    assert set(ast.literal_eval(assignments["WORKFLOWS"])) == {"text-to-image.json", "image-to-image.json"}
     assert "https://research.google.com/colaboratory/faq.html#disallowed-activities" in data.decode()
     assert all(term not in data.lower() for term in [
-        b"cloudflared", b"ngrok", b"0.0.0.0", b"share=true", b"--enable-manager", b"/home/"])
+        b"ngrok", b"0.0.0.0", b"share=true", b"--enable-manager", b"/home/"])
     (project / PUBLIC).write_bytes(data + b"\n")
     build(project, "--check", success=False)
+
+
+def test_external_tab_is_opt_in_pinned_and_inert_at_startup(monkeypatch, tmp_path):
+    import atexit
+    import http.client
+    import IPython.display
+    import socket
+    import urllib.request
+    from colab import build_notebook as builder
+
+    data = builder.assemble([], builder.extension_files())
+    code = "".join(json.loads(data)["cells"][-1]["source"])
+    module = (ROOT / "colab/tunnel.py").read_text(encoding="utf-8").strip()
+    # Only the gated module names the binary, pinned to the verified release.
+    assert module in code and "cloudflared" not in code.replace(module, "").lower()
+    assert '"758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881ac14dcb1da51c2"' in module
+    assert all(term not in data.lower() for term in [
+        b"ngrok", b"0.0.0.0", b"share=true", b"--enable-manager", b"/home/"])
+    # One way in: the handler of its own button.
+    tree = ast.parse(code)
+    callers = [function.name for function in ast.walk(tree) if isinstance(function, ast.FunctionDef)
+               for node in ast.walk(function) if isinstance(node, ast.Call)
+               and getattr(node.func, "id", None) == "open_external_access"]
+    assert callers == ["enable_external"]
+    assert [ast.unparse(node) for node in ast.walk(tree) if isinstance(node, ast.Call)
+            and "self.enable_external" in map(ast.unparse, node.args)] == [
+        "button('Enable protected Cloudflare tab', self.enable_external, 'warning')"]
+
+    # Running the cell starts no process, download, connection or listening socket.
+    forbidden = Mock(side_effect=AssertionError("nothing may start"))
+    monkeypatch.setattr(subprocess, "Popen", forbidden)
+    monkeypatch.setattr(urllib.request, "urlopen", forbidden)
+    monkeypatch.setattr(http.client, "HTTPSConnection", forbidden)
+    monkeypatch.setattr(socket.socket, "listen", forbidden)
+    monkeypatch.setattr(shutil, "which", lambda _: None)
+    monkeypatch.setattr(IPython.display, "display", Mock())
+    monkeypatch.setattr(atexit, "register", Mock())
+    monkeypatch.chdir(tmp_path)
+    ns = {}
+    exec(code, ns)
+    assert ns["atelier"].server.external is None and not list(tmp_path.iterdir())
+    forbidden.assert_not_called()
 
 
 def test_build_does_not_run_cell(project):
@@ -121,24 +243,37 @@ def test_extension_is_only_text_in_the_kernel(project, monkeypatch):
 
     for filename in ("extension/__init__.py", "extension/web/models.js", "models.py"):
         with (project / "colab" / filename).open("a") as out:
+            if filename == "models.py":
+                # The local builder imports this module to validate the nine presets.
+                out.write("\nimport os\nif os.getenv('ATELIER_TEST_KERNEL'):\n"
+                          "    raise AssertionError('do not import')\n")
+                continue
             out.write("\nraise AssertionError('do not import')\n")
     build(project)
     build(project, "--check")
+    monkeypatch.setenv("ATELIER_TEST_KERNEL", "1")
+    monkeypatch.syspath_prepend(str(project / "colab"))
     monkeypatch.setattr(shutil, "which", lambda _: None)
     monkeypatch.setattr(IPython.display, "display", Mock())
-    ns = {}
+    ns = {"__name__": "__main__"}
     exec(nbformat.read(project / PUBLIC, as_version=4).cells[-1].source, ns)
     assert all("do not import" in text for text in ns["EXTENSION_FILES"].values())
     assert {"list_catalog", "download_model", "validate_models"}.isdisjoint(ns)
 
 
-@pytest.mark.parametrize("filename", ["models.py", "extension/__init__.py", "extension/web/models.js"])
+@pytest.mark.parametrize("filename", ["models.py", "extension/__init__.py", "extension/web/models.js",
+                                      "runtime.py", "tunnel.py", "panel.py", "guide.md",
+                                      "../presets/video/video-wan-2-2-5b.json",
+                                      "../workflows/image-to-image.json"])
 def test_builder_rejects_linked_payload(project, filename):
     source = project / "colab" / filename
     other = project / "copy"
     source.rename(other)
     source.symlink_to(other)
+    with (project / "colab/models.py").open("a") as out:
+        out.write("\nfrom pathlib import Path\nPath('imported').touch()\n")
     build(project, success=False)
+    assert not (project / "imported").exists()
     assert not (project / PUBLIC).exists()
 
 
@@ -155,6 +290,15 @@ def test_reject_manifest_without_touching_files(project, bad):
     assert not (project / BACKUP).exists()
     assert not (project / PERSONAL).exists()
     assert not (project / PUBLIC).exists()
+
+
+def test_linked_package_cannot_replace_the_validated_engine(project):
+    package = project / "other"
+    package.mkdir()
+    (package / "__init__.py").write_text("from pathlib import Path\nPath('imported').touch()\n")
+    (project / "colab/models").symlink_to(package, target_is_directory=True)
+    build(project, success=False)
+    assert not (project / "imported").exists()
 
 
 def test_personalization_and_restore(project):
@@ -388,6 +532,100 @@ def test_private_output_is_never_a_symlink(project, name):
     build(project, "--local", success=False)
     assert (project / name).is_symlink()
     assert manifest.read_bytes() == SELECTION
+
+
+@pytest.mark.parametrize("active", [False, True])
+def test_cell_after_an_older_workshop(monkeypatch, tmp_path, active):
+    import atexit
+    import IPython.display
+    from colab import build_notebook as builder
+
+    monkeypatch.setattr(atexit, "register", Mock())
+    monkeypatch.setattr(IPython.display, "display", Mock())
+    monkeypatch.setattr(shutil, "which", lambda _: None)
+    monkeypatch.setattr(subprocess, "Popen", Mock(side_effect=AssertionError("unexpected process")))
+    scope = {}
+    source = "".join(json.loads(builder.assemble([], builder.extension_files()))["cells"][-1]["source"])
+    source = source.replace("/content/AtelierImages/ComfyUI", str(tmp_path))
+    exec(source, scope)
+    old = scope["atelier"]
+    old.drive.value = "read"
+    server = old.server
+    # Earlier cells had neither a build identifier nor the external tab API.
+    server.__dict__.pop("workshop_build", None)
+    del server.external
+    del type(server).stop_external
+    if active:
+        server.process = Mock()
+        server.process.poll.return_value = None
+        server.proxy = "https://previous.invalid/"
+    exec(source, scope)
+    ui = scope["atelier"]
+    if active:
+        assert ui is old and ui.launch_button.disabled
+        assert "Save" in ui.status.value and "Stop ComfyUI" in ui.status.value
+        assert "ready" not in ui.status.value
+        server.process.terminate.assert_not_called()
+        server.process.kill.assert_not_called()
+    else:
+        assert ui.server is not server and ui.server.external is None
+        assert ui.drive.value == "read"
+        scope["install"] = Mock(side_effect=RuntimeError())
+        monkeypatch.setitem(sys.modules, "google.colab", Mock())
+        ui.eligible.value = True
+        ui.launch_button.click()
+        scope["install"].assert_called_once()
+    subprocess.Popen.assert_not_called()
+
+
+def test_cell_leaves_an_unrelated_object_alone(monkeypatch):
+    import IPython.display
+    from colab import build_notebook as builder
+
+    monkeypatch.setattr(IPython.display, "display", Mock())
+    monkeypatch.setattr(shutil, "which", lambda _: None)
+    foreign = Mock()
+    foreign.running.return_value = False
+    scope = {"_atelier_server": foreign}
+    exec("".join(json.loads(builder.assemble([], builder.extension_files()))["cells"][-1]["source"]), scope)
+    assert scope["_atelier_server"] is foreign and not foreign.method_calls
+    assert "fresh" in IPython.display.display.call_args.args[0].value
+
+
+def test_same_build_reconnects_but_a_different_selection_never_relabels_it(monkeypatch, tmp_path):
+    import atexit
+    import IPython.display
+    from colab import build_notebook as builder
+    from colab.models import validate_models
+
+    monkeypatch.setattr(atexit, "register", Mock())
+    monkeypatch.setattr(IPython.display, "display", Mock())
+    monkeypatch.setattr(shutil, "which", lambda _: None)
+    monkeypatch.setattr(subprocess, "Popen", Mock(side_effect=AssertionError("unexpected process")))
+    scope = {}
+    files = builder.extension_files()
+    selection = validate_models(json.loads(SELECTION))
+
+    def run(entries):
+        code = "".join(json.loads(builder.assemble(entries, files))["cells"][-1]["source"])
+        exec(code.replace("/content/AtelierImages/ComfyUI", str(tmp_path)), scope)
+        return scope["atelier"]
+
+    ui = run(selection)
+    server = ui.server
+    server.proxy = "https://local.invalid/"
+    server.process = Mock()
+    server.process.poll.return_value = None
+    server.external = Mock(url="https://tab.invalid/", code="synthetic")
+    panel = run(selection)
+    assert panel is not ui and panel.server is server and panel.access.value
+    assert "synthetic" in panel.external_access.value
+    server.external.on_exit(server.external)
+    assert not panel.external_access.value
+    assert run([]) is panel and panel.selection == selection and "Save" in panel.status.value
+    server.process.terminate.assert_not_called()
+    server.external.stop.assert_not_called()
+    subprocess.Popen.assert_not_called()
 
 
 @pytest.mark.parametrize("package", [None, "google.colab"])

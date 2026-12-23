@@ -8,13 +8,16 @@ import os
 import re
 import secrets
 import shutil
+import socket
+import ssl
 import stat
 import subprocess
 import tempfile
 import threading
 import time
 import warnings
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+from enum import Enum
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
@@ -36,8 +39,49 @@ _SHA256 = re.compile(r"[0-9a-fA-F]{64}")
 _MAX_SIZE = 2**53 - 1  # Number.MAX_SAFE_INTEGER in the ComfyUI sidebar.
 
 
+class Issue(Enum):
+    """Fixed messages shared by the engine and sidebar. Never include request or file data."""
+
+    ACCESS = ("Hugging Face denied access ({status}). Check the file and repository access. "
+              "For restricted files, enable HF_TOKEN in Colab and restart ComfyUI.")
+    CDN_ACCESS = ("The download server rejected the temporary link ({status}). "
+                  "Retry Install from the original Hugging Face file.")
+    MISSING = "File not found (404). Check the repository, revision and file on Hugging Face."
+    LIMIT = "Hugging Face rate limit reached (429). Wait a few minutes before retrying."
+    SERVICE = "Hugging Face is temporarily unavailable ({status}). Wait a moment and retry the same file."
+    REJECTED = "Hugging Face rejected the request ({status}). Check the file and revision on Hugging Face."
+    NO_RANGE = "The server refused the byte range (416). Check the revision and retry in a fresh session."
+    RANGE = "The server returned a different byte range. Keep the partial files together and retry."
+    ENCODING = "Unexpected file encoding. Retry the original file from Hugging Face."
+    LENGTH = "The download size differs from the expected size. Check the source and retry."
+    TIMEOUT = "Connection to Hugging Face timed out. Retry the same file."
+    DNS = "Colab could not find the Hugging Face server (DNS). Wait a moment and retry."
+    TLS = "Secure connection to Hugging Face failed (TLS). Retry in a fresh session."
+    SPACE = "Insufficient local disk space. Free up space in this session and retry."
+    QUOTA = "The session storage quota is full. Free up space or choose a smaller file."
+    SIZE_LIMIT = "The file exceeds the session's file size limit. Choose a smaller file."
+    READ_ONLY = "Session storage is read-only. Save your work and start a fresh session."
+    PERMISSION = "Cannot access the local model folder. Check write permissions or start a fresh session."
+    CONFLICT = "A local file already exists at the destination. Check installed files before retrying."
+    STORAGE = "Cannot read or write session storage. Check free space and retry in a fresh session."
+    FOLDER = "Could not prepare the local model folder. Save your work and start a fresh session."
+    PARALLEL = "Cannot start aria2 to resume. Keep the partial files together and retry in a fresh session."
+    RESUME = "Incompatible aria2 resume data. Keep the files together and retry in a fresh session."
+    RELAY = "The local aria2 relay stopped. Retry Install for the same file."
+    TRANSFER = "Unexpected installation error. Restart ComfyUI and retry the same file."
+
+
 class ModelError(ValueError):
     """Error safe to display in the notebook."""
+
+    def __init__(self, detail, *, status=None):
+        self.issue = detail if isinstance(detail, Issue) else None
+        self.status = status if type(status) is int and 100 <= status <= 599 else None
+        super().__init__(self.diagnostic() or detail)
+
+    def diagnostic(self):
+        if self.issue:
+            return self.issue.value.format(status=self.status or "unknown status")
 
 
 def _folder(value):
@@ -154,7 +198,12 @@ _HUB_HOST = "huggingface.co"
 _DOWNLOAD_HOSTS = {
     _HUB_HOST, "cdn-lfs.huggingface.co", "cdn-lfs.hf.co", "cdn-lfs-us-1.hf.co",
     "cdn-lfs-eu-1.hf.co", "cas-bridge.xethub.hf.co",
-    "us.aws.cdn.hf.co", "eu.aws.cdn.hf.co",
+    "eu.aws.cdn.hf.co",
+    # Static snapshot of cdnDomains from huggingface.co/.well-known/meta.json.
+    "aws.cdn.hf.co", "us.aws.cdn.hf.co", "us-east-1.aws.cdn.hf.co", "us-west-2.aws.cdn.hf.co",
+    "eu-west-3.aws.cdn.hf.co", "ap-southeast-1.aws.cdn.hf.co",
+    "us.gcp.cdn.hf.co", "us-east1.us.gcp.cdn.hf.co", "us-central1.us.gcp.cdn.hf.co",
+    "us-west4.us.gcp.cdn.hf.co", "europe-west4.us.gcp.cdn.hf.co", "asia-southeast1.us.gcp.cdn.hf.co",
 }
 _COMMIT = re.compile(r"[0-9a-f]{40}")
 
@@ -181,50 +230,83 @@ def _redirect(url, location):
     raise ModelError("Redirect not allowed.")
 
 
+def _network_error(error):
+    if isinstance(error, TimeoutError):
+        return _Unavailable(Issue.TIMEOUT)
+    if isinstance(error, socket.gaierror):
+        return _Unavailable(Issue.DNS)
+    if isinstance(error, ssl.SSLError):
+        return _Unavailable(Issue.TLS)
+    return _Unavailable("Connection to Hugging Face interrupted.")
+
+
+def _http_error(status, cdn):
+    if status in (401, 403):
+        if cdn:
+            return ModelError(Issue.CDN_ACCESS, status=status)
+        return _Restricted(Issue.ACCESS, status=status)
+    if status == 404:
+        return ModelError(Issue.MISSING)
+    if status == 416:
+        return ModelError(Issue.NO_RANGE)
+    if status == 429:
+        return _Unavailable(Issue.LIMIT)
+    if status == 408 or 500 <= status < 600:
+        return _Unavailable(Issue.SERVICE, status=status)
+    return ModelError(Issue.REJECTED, status=status)
+
+
 @contextmanager
 def _request(method, url, token, byte_range=None):
-    """Follow redirects manually without exposing temporary links."""
-    try:
-        for _ in range(6):
-            parts = urlsplit(url)
-            if parts.scheme != "https" or parts.netloc not in _DOWNLOAD_HOSTS:
-                raise ModelError("Download host not allowed.")
-            headers = {"Accept-Encoding": "identity"}
-            if byte_range:
-                headers["Range"] = byte_range
-            if parts.netloc != _HUB_HOST:
-                token = None
-            if token:
-                headers["Authorization"] = "Bearer " + token
-            connection = http.client.HTTPSConnection(parts.netloc, timeout=30)
-            # An earlier cell may have enabled global HTTP debugging.
-            connection.debuglevel = 0
+    """Follow only approved hops. Retry once from the original URL before passing out a body."""
+    target, auth = url, token
+    retried = False
+    for hop in range(6):
+        can_retry = not retried and hop < 5
+        parts = urlsplit(target)
+        if parts.scheme != "https" or parts.netloc not in _DOWNLOAD_HOSTS:
+            raise ModelError("Download host not allowed.")
+        headers = {"Accept-Encoding": "identity"}
+        if byte_range:
+            headers["Range"] = byte_range
+        cdn = parts.netloc != _HUB_HOST
+        if cdn:
+            auth = None
+        if auth:
+            headers["Authorization"] = "Bearer " + auth
+        with ExitStack() as stack:
             try:
+                connection = http.client.HTTPSConnection(parts.netloc, timeout=30)
+                stack.callback(connection.close)
+                # An earlier cell may have enabled global HTTP debugging.
+                connection.debuglevel = 0
                 path = parts.path + ("?" + parts.query if parts.query else "")
                 connection.request(method, path, headers=headers)
-                with connection.getresponse() as response:
-                    status = response.status
-                    if status in (301, 302, 303, 307, 308):
-                        url = _redirect(url, response.getheader("Location"))
-                        # For large files, the Hub provides the size and hash.
-                        # The 302 Content-Length describes the redirect itself.
-                        if method != "HEAD" or urlsplit(url).netloc == _HUB_HOST:
-                            continue
-                    elif status in (401, 403):
-                        raise _Restricted(f"Access denied ({status}). Check HF_TOKEN and "
-                                          "your access to the repository on Hugging Face.")
-                    elif status == 429 or 500 <= status < 600:
-                        raise _Unavailable(f"Hugging Face service unavailable ({status}).")
-                    elif status not in (200, 206):
-                        raise ModelError(f"Hugging Face request rejected ({status}).")
+                response = stack.enter_context(connection.getresponse())
+            except (OSError, http.client.HTTPException) as error:
+                if not can_retry or not isinstance(error, (TimeoutError, ConnectionError)):
+                    raise _network_error(error) from None
+            else:
+                status = response.status
+                if status in (301, 302, 303, 307, 308):
+                    target = _redirect(target, response.getheader("Location"))
+                    # The Hub's redirect describes the large file via X-Linked-*.
+                    # Content-Length here describes only the redirect itself.
+                    if method != "HEAD" or urlsplit(target).netloc == _HUB_HOST:
+                        continue
+                elif status not in (200, 206):
+                    transient = status in (408, 500, 502, 503, 504) or (cdn and status in (401, 403))
+                    if not can_retry or not transient or response.getheader("Retry-After") is not None:
+                        raise _http_error(status, cdn)
+                    response = None
+                if response is not None:
+                    # Local file writes and progress callbacks are outside the network exception handler.
                     yield response
                     return
-            finally:
-                connection.close()
-        raise ModelError("Too many redirects.")
-    except (OSError, http.client.HTTPException):
-        pass
-    raise _Unavailable("Connection to Hugging Face interrupted.")
+        # Never replay a signed CDN link. Keep the same commit, range and six-hop budget.
+        target, auth, retried = url, token, True
+        time.sleep(1)
+    raise ModelError("Too many redirects.")
 
 
 def _url(spec, revision):
@@ -574,10 +656,12 @@ def _data(url, token, size, byte_range):
     with _request("GET", url, token, byte_range) as response:
         expected = f"bytes {start}-{end}/{size}" if byte_range else None
         if (response.status != (206 if byte_range else 200)
-                or response.getheader("Content-Range") != expected
-                or response.getheader("Content-Encoding", "identity") != "identity"
-                or response.getheader("Content-Length", str(end-start+1)) != str(end-start+1)):
-            raise ModelError("Response does not match the requested byte range.")
+                or response.getheader("Content-Range") != expected):
+            raise ModelError(Issue.RANGE)
+        if response.getheader("Content-Encoding", "identity").lower() != "identity":
+            raise ModelError(Issue.ENCODING)
+        if response.getheader("Content-Length", str(end-start+1)) != str(end-start+1):
+            raise ModelError(Issue.LENGTH)
         yield response, end - start + 1, expected
 
 
@@ -594,7 +678,7 @@ def _stream(cache, source, url, token, size, meter):
         if source:
             with source.open("rb") as reader:
                 reader.seek(offset)
-                _copy(reader, output, size - offset, meter)
+                _copy(reader, output, size - offset, meter, remote=False)
         else:
             with _data(url, token, size, byte_range) as (reader, length, _):
                 _copy(reader, output, length, meter)
@@ -603,14 +687,22 @@ def _stream(cache, source, url, token, size, meter):
             raise ModelError("Partial file replaced during transfer.")
 
 
-def _copy(reader, output, length, meter=None):
+def _copy(reader, output, length, meter=None, *, remote=True):
+    def read(count):
+        try:
+            return reader.read(count)
+        except (OSError, http.client.HTTPException) as error:
+            if not remote:
+                raise
+            raise _network_error(error) from None
+
     remaining = length
     while remaining:
-        chunk = reader.read(min(_BLOCK, remaining))
+        chunk = read(min(_BLOCK, remaining))
         if not chunk:
             raise ModelError("Transfer interrupted. Resume available.")
         remaining -= len(chunk)
-        if not remaining and reader.read(1):
+        if not remaining and read(1):
             raise ModelError("Size of transferred data exceeds the expected value.")
         output.write(chunk)
         if meter and remaining:
@@ -635,6 +727,9 @@ def _relay(url, token, size):
             if self.path != route:
                 self.send_error(404)
                 return
+            if self.server.failure and self.server.failure.issue == Issue.LIMIT:
+                self.send_error(429)
+                return
             sent = False
             try:
                 with _data(url, token, size, self.headers.get("Range")) as (reader, length, span):
@@ -646,18 +741,29 @@ def _relay(url, token, size):
                     self.end_headers()
                     sent = True
                     _copy(reader, self.wfile, length)
+            except ConnectionError:
+                # aria2 can close a segment early. Upstream reads already raise ModelError.
+                return
             except ModelError as error:
-                self.server.failure = str(error)
+                self.server.record_failure(error)
                 if not sent:
                     self.send_error(502)
 
     class Server(ThreadingHTTPServer):
         daemon_threads = False
         failure = None
+        failure_lock = threading.Lock()
+
+        def record_failure(self, error):
+            # Keep the latest cause without its traceback. A 429 stops further upstream requests
+            # even if another segment that was already in flight fails afterwards.
+            with self.failure_lock:
+                if self.failure is None or (self.failure.issue != Issue.LIMIT and error.issue != Issue.RELAY):
+                    self.failure = ModelError(error.issue or str(error), status=error.status)
 
         def handle_error(self, request, client_address):
             # Never send network traces to a cell.
-            self.failure = "Download relay error."
+            self.record_failure(ModelError(Issue.RELAY))
 
     with Server(("127.0.0.1", 0), Handler) as server:
         thread = threading.Thread(target=server.serve_forever, args=(0.1,))
@@ -669,6 +775,10 @@ def _relay(url, token, size):
             thread.join()
 
 
+class _ParallelUnavailable(ModelError):
+    """The local relay or binary could not start. No process has been given a destination."""
+
+
 def _parallel(cache, binary, url, token, size, meter):
     # aria2 may buffer stdout until completion when using a pipe.
     # Read measurements from stderr without exposing program output.
@@ -678,12 +788,14 @@ def _parallel(cache, binary, url, token, size, meter):
             "-x8", "-s8", "-k1M", "--max-tries=2", "--retry-wait=1", "--timeout=45",
             "--human-readable=false", "--truncate-console-readout=false",
             "--stderr=true", "--summary-interval=0", "--download-result=hide", "--input-file=-"]
-    with (
-        _relay(url, token, size) as (server, address),
-        subprocess.Popen(args, cwd=cache.path.parent, env={}, stdin=subprocess.PIPE,
-                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                         text=True, errors="replace") as process,
-    ):
+    with ExitStack() as stack:
+        try:
+            server, address = stack.enter_context(_relay(url, token, size))
+            process = stack.enter_context(subprocess.Popen(
+                args, cwd=cache.path.parent, env={}, stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace"))
+        except (OSError, subprocess.SubprocessError):
+            raise _ParallelUnavailable(Issue.PARALLEL) from None
         try:
             with process.stdin:
                 process.stdin.write(f"{address}\n  out={cache.part.name}\n")
@@ -691,8 +803,20 @@ def _parallel(cache, binary, url, token, size, meter):
                 match = re.search(r" (\d+)B/\d+B.*?DL:(\d+)B", line)
                 if match and int(match[1]) < size:
                     meter.update(int(match[1]), int(match[2]))
-            if process.wait():
-                raise ModelError(server.failure or "aria2c failed. Resume available.")
+            status = process.wait()
+            # aria2 reports local failures by exit code. Its output can contain private paths.
+            if status == 9:
+                raise ModelError(Issue.SPACE)
+            if status == 10:
+                raise ModelError(Issue.RESUME)
+            if status in (11, 13):
+                raise ModelError(Issue.CONFLICT)
+            if 14 <= status <= 18:
+                raise ModelError(Issue.STORAGE)
+            if status:
+                raise server.failure or ModelError("aria2c failed. Resume available.")
+        except BrokenPipeError:
+            raise ModelError(Issue.RELAY) from None
         finally:
             if process.poll() is None:
                 process.kill()
@@ -731,8 +855,17 @@ def _install(cache, metadata, source, url, token, progress):
     try:
         cache.check_resume()
         if parallel:
-            _parallel(cache, binary, url, token, size, meter)
-        else:
+            try:
+                _parallel(cache, binary, url, token, size, meter)
+            except _ParallelUnavailable:
+                # Never append a sequential stream to a sparse or competing transfer.
+                if cache.resume != (None, None):
+                    raise
+                cache.check_resume()
+                cache.record_state(commit, size, digest, "stream")
+                cache.check_resume()
+                parallel = False
+        if not parallel:
             _stream(cache, source, url, token, size, meter)
     finally:
         if not any(_regular(path) for path in (cache.part, cache.control, cache.path)):
@@ -772,7 +905,12 @@ def inspect_model(entry, *, token_provider=None):
 def _download(spec, models_dir, drive_dir, save_to_drive, token_provider, progress):
     if type(save_to_drive) is not bool or (save_to_drive and drive_dir is None):
         raise ModelError("Specify a Drive folder to enable backups.")
-    local = _Cache(models_dir, spec, True)
+    try:
+        local = _Cache(models_dir, spec, True)
+    except ModelError:
+        raise
+    except (ValueError, TypeError, OverflowError):
+        raise ModelError(Issue.FOLDER) from None
     drive = None
     if drive_dir is not None:
         if Path(drive_dir).absolute() == local.path.parent.parent:
@@ -823,6 +961,22 @@ def _download(spec, models_dir, drive_dir, save_to_drive, token_provider, progre
     return local.path
 
 
+def storage_issue(error):
+    if error.errno == errno.ENOSPC:
+        return Issue.SPACE
+    if error.errno == errno.EDQUOT:
+        return Issue.QUOTA
+    if error.errno == errno.EFBIG:
+        return Issue.SIZE_LIMIT
+    if error.errno == errno.EROFS:
+        return Issue.READ_ONLY
+    if isinstance(error, PermissionError):
+        return Issue.PERMISSION
+    if isinstance(error, FileExistsError):
+        return Issue.CONFLICT
+    return Issue.STORAGE
+
+
 def download_model(entry, models_dir, *, drive_dir=None, save_to_drive=False,
                    token_provider=None, progress=None):
     """Install one entry and return a Path under models_dir/type.
@@ -840,6 +994,8 @@ def download_model(entry, models_dir, *, drive_dir=None, save_to_drive=False,
             return _download(spec, models_dir, drive_dir, save_to_drive, token_provider, progress)
     except ModelError:
         raise
+    except OSError as error:
+        raise ModelError(storage_issue(error)) from None
     except Exception:  # noqa: BLE001, S110 - suppress raw client and callback errors
         pass
-    raise ModelError("Transfer failed. Check the cache and its permissions.")
+    raise ModelError(Issue.TRANSFER)

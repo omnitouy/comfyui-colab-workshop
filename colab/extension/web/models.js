@@ -1,6 +1,8 @@
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
 
+// build_notebook.py embeds validated choices here, including the complete graphs.
+const presets = JSON.parse("[]");
 const hub = "https://huggingface.co/";
 const downloadUrl = "/atelier/models/download";
 const inspectUrl = "/atelier/models/inspect";
@@ -24,6 +26,15 @@ function fromLink(url) {
   const file = parts.join("/");
   if (!file.endsWith(".safetensors") || file.length > 1024) return null;
   return { repo: `${owner}/${name}`, revision, file };
+}
+
+// Accept the two public copy formats only in the manual field. The request
+// validator, server and manifests still require a canonical /resolve/ URL.
+function copiedLink(value) {
+  const raw = value.trim().replace(/\?download=true$/, "");
+  if (/\bhf_/i.test(raw)) return null;
+  const canonical = raw.replace(/^(https:\/\/huggingface\.co\/[^/]+\/[^/]+\/)blob\//, "$1resolve/");
+  return fromLink(canonical) ? canonical : null;
 }
 
 function validEntry(entry) {
@@ -100,6 +111,14 @@ function pause(signal, delay) {
 
 class TransferChanged extends Error {}
 
+function checkState(state) {
+  if (!validRequestId(state.session_id) || !["idle", "running", "done", "error"].includes(state.status)
+      || (state.status !== "idle" && (!Number.isSafeInteger(state.job) || state.job < 1
+        || !validRequestId(state.request_id)))) {
+    throw new Error(unexpected);
+  }
+}
+
 // Both identifiers must stay stable between transfer status checks.
 export async function followDownload(api, job, onChange = () => {}, signal) {
   let requestId;
@@ -107,11 +126,7 @@ export async function followDownload(api, job, onChange = () => {}, signal) {
     signal?.throwIfAborted();
     const state = await request(api, "/atelier/models/state", undefined, { signal });
     signal?.throwIfAborted();
-    if (!["idle", "running", "done", "error"].includes(state.status)
-        || (state.status !== "idle" && (!Number.isSafeInteger(state.job) || state.job < 1
-          || !validRequestId(state.request_id)))) {
-      throw new Error(unexpected);
-    }
+    checkState(state);
     if (job != null && (job !== state.job || state.status === "idle"
         || (requestId && requestId !== state.request_id))) {
       throw new TransferChanged("The transfer changed. Check its status in Atelier Models.");
@@ -184,6 +199,9 @@ const styles = `
 .atelier-models button { flex: 1 1 auto; }
 .atelier-models :is(section,header,div) > button:not(.controls > button) { margin-top: 6px; }
 .atelier-models button.primary { color: var(--surface); background: var(--fg-color, CanvasText); font-weight: 600; }
+.atelier-models button[aria-pressed=true] { border-color: currentColor; font-weight: 650; }
+.atelier-models .versions { display: grid; }
+.atelier-models .versions button { text-align: start; }
 .atelier-models :is(a,button:enabled,summary):hover { text-decoration: underline; }
 .atelier-models :focus-visible { outline: 2px solid var(--fg-color, CanvasText); outline-offset: 2px; }
 .atelier-models button:disabled { opacity: .55; }
@@ -303,7 +321,115 @@ function progressInfo(state, bar, info) {
   bar.setAttribute("aria-valuetext", info.textContent);
 }
 
-function choices(form, selection, types, install, inspect, setBusy) {
+function guidedChoices(form, types, batches, install, setBusy) {
+  const section = node("section");
+  const tasks = node("div", "", "controls");
+  const versions = node("div", "", "controls versions");
+  const preview = node("div");
+  const space = node("small");
+  let free, total;
+
+  function updateSpace(value) {
+    free = value;
+    space.textContent = "Keep an extra 4 MiB free on disk.";
+    space.className = "";
+    if (Number.isFinite(free) && total + 4 * 1024 ** 2 > free) {
+      space.textContent = "A fresh install with a 4 MiB margin exceeds free disk space. "
+        + "Free up space unless files are already installed.";
+      space.className = "warning";
+    }
+  }
+
+  async function open(preset, result) {
+    if (form.disabled || !result.isConnected) return;
+    setBusy({ action: true });
+    result.textContent = "Opening workflow…";
+    try {
+      // Frontend 1.61.21: clean graph, restore view, null creates a new temporary
+      // workflow. A filename can instead bind the graph to an existing tab.
+      const loaded = await app.loadGraphData(structuredClone(preset.workflow), true, true, null);
+      if (!loaded) throw new Error();
+      result.textContent = "Opened in a tab inside ComfyUI. Check model availability and fill in the inputs before Run.";
+    } catch {
+      result.textContent = "Could not open the workflow. Check ComfyUI and try again.";
+    } finally {
+      setBusy({ action: false });
+    }
+  }
+
+  function show(preset) {
+    const { files, workflow } = preset;
+    const card = node("article");
+    preview.replaceChildren(card);
+    const image = workflow.nodes.some(n => n.type === "LoadImage");
+    const text = workflow.nodes.some(n => n.type.includes("TextEncode"));
+    const input = image ? (text ? "an image and text" : "an image") : "text";
+    card.append(node("strong", preset.name), node("p", preset.description),
+      node("p", "Start with " + input + "."), node("p", preset.requirements));
+    if (!files.length || !files.every(f => validEntry(f) && types.includes(f.type))) {
+      card.append(live("Required files unavailable. Check this workshop version."));
+      return;
+    }
+    total = files.reduce((sum, file) => sum + file.size, 0);
+    updateSpace(free);
+    const count = files.length === 1 ? "1 file" : `${files.length} files`;
+    card.append(node("p", `${count} · ${bytes(total)} (${number.format(total)} bytes)`), space);
+    for (const repo of new Set(files.map(f => f.repo))) {
+      const link = modelLink(repo);
+      link.textContent += " · " + repo;
+      card.append(link);
+    }
+    if (!batches.has(preset)) {
+      const batch = { preset, next: 0, result: live(), warnings: node("div") };
+      batch.start = button("Install all files", () => {
+        if (form.disabled || !batch.start.isConnected) return;
+        if (batch.next === files.length) {
+          batch.next = 0;
+          batch.warnings.replaceChildren();
+        }
+        batch.active = true;
+        install(files[batch.next], batch.result, batch);
+      }, "primary");
+      batches.set(preset, batch);
+    }
+    const batch = batches.get(preset);
+    const controls = node("div", "", "controls");
+    const result = live();
+    controls.append(batch.start, button("Open workflow", () => open(preset, result)));
+    if (files.length > 1) {
+      card.append(node("small", "Closing the sidebar pauses the installation after this file. "
+        + "Reopen Atelier Models and click Resume installation to continue."));
+    }
+    card.append(controls, batch.result, batch.warnings,
+      node("small", "Open a tab inside ComfyUI without running it. Install the files before using Run."), result);
+  }
+
+  function option(group, label, action) {
+    const el = button(label, () => {
+      if (form.disabled || !el.isConnected) return;
+      for (const other of group.children) other.setAttribute("aria-pressed", String(other === el));
+      action();
+    });
+    el.setAttribute("aria-pressed", "false");
+    group.append(el);
+  }
+
+  const uses = [["create", "Create image"], ["edit", "Edit image"], ["video", "Make video"]];
+  for (const [task, title] of uses) {
+    const options = presets.filter(p => p.task === task);
+    if (!options.length) continue;
+    option(tasks, title, () => {
+      preview.replaceChildren();
+      versions.replaceChildren(node("small", "Choose a model and version"));
+      for (const preset of options) option(versions, preset.name, () => show(preset));
+    });
+  }
+  section.append(node("h3", "What would you like to do?"), tasks, versions, preview);
+  form.append(section);
+  return updateSpace;
+}
+
+function choices(form, prepared, selection, types, install, inspect, setBusy) {
   function actions(entry) {
     const box = node("div");
     const result = live();
@@ -330,11 +456,11 @@ function choices(form, selection, types, install, inspect, setBusy) {
     return el;
   }
 
-  if (selection.length) {
-    const prepared = node("section");
-    prepared.append(node("h3", "Prepared selection"), ...selection.map(card));
-    form.append(prepared);
-  }
+  if (selection.length) prepared.append(...selection.map(card));
+  else prepared.append(node("small", "No files were prepared for this notebook."));
+  const advanced = node("section");
+  advanced.append(node("h3", "Advanced · Install individual files"));
+  form.append(prepared, advanced);
 
   const manual = node("details");
   const input = node("input");
@@ -346,12 +472,12 @@ function choices(form, selection, types, install, inspect, setBusy) {
   folder.required = true;
   const preview = node("div");
   function previewLink() {
-    const url = input.value.trim();
+    const url = copiedLink(input.value);
     const spec = fromLink(url);
     preview.replaceChildren();
     if (!spec) {
-      if (/[?#@]|\bhf_[a-z0-9]{12,}|\bbearer\s/i.test(url)) input.value = "";
-      if (url) preview.append(live("Invalid link. Copy the /resolve/ link without parameters."));
+      if (input.value.trim()) preview.append(live("Invalid link. Copy a public /resolve/ or /blob/ file link."));
+      if (/[?#@]|\bhf_|\bbearer\s/i.test(input.value)) input.value = "";
       return;
     }
     preview.append(modelLink(spec.repo));
@@ -366,11 +492,12 @@ function choices(form, selection, types, install, inspect, setBusy) {
   input.addEventListener("input", previewLink);
   folder.addEventListener("change", previewLink);
   manual.append(node("summary", "Direct Hugging Face link"),
-    node("small", "Use a /resolve/ link to a .safetensors file without credentials or parameters."),
+    node("small", "Paste a Hugging Face /resolve/ or /blob/ .safetensors link. "
+      + "Only the optional ?download=true suffix is accepted. Never paste credentials."),
     field("File link", input), field("Folder (required)", folder), preview);
-  form.append(manual);
+  advanced.append(manual);
 
-  const catalog = node("section");
+  const catalog = node("details");
   const search = node("input");
   search.type = "search";
   search.placeholder = "File or repository";
@@ -421,8 +548,10 @@ function choices(form, selection, types, install, inspect, setBusy) {
       setBusy({ catalog: false });
     }
   });
-  catalog.append(node("h3", "ComfyUI-Manager catalog"), notice, load, controls);
-  form.append(catalog);
+  catalog.append(node("summary", "ComfyUI-Manager catalog"),
+    node("small", "Browse the full catalog. Check compatibility and any other files each model needs."),
+    notice, load, controls);
+  advanced.append(catalog);
 }
 
 function createPanel() {
@@ -439,19 +568,29 @@ function createPanel() {
   const readings = node("div");
   details.append(node("summary", "Transfer details"), readings);
   details.hidden = true;
-  const resume = button("Resume tracking", () => { if (!busy.action) track(); });
+  const resume = button("Resume tracking", () => { if (!busy.action && !resume.hidden) track(); });
   const retry = button("Refresh lists", () => refresh());
-  resume.hidden = retry.hidden = true;
+  const stop = button("Stop after this file", pauseBatch);
+  const queue = node("p");
+  resume.hidden = retry.hidden = stop.hidden = true;
   const form = node("fieldset");
   form.setAttribute("aria-label", "Install a model");
-  header.append(status, bar, info, resume, retry, details);
+  const prepared = node("section");
+  prepared.append(node("h3", "Prepared selection"),
+    node("small", "A coding agent can help you choose files and build a private notebook from models.json. "
+      + "Your choices appear here for you to install."));
+  form.append(prepared);
+  header.append(queue, status, bar, info, stop, resume, retry, details);
   root.append(node("style", styles), node("h2", "Atelier Models"), free,
-    node("small", "GPU memory (VRAM) is separate from disk space. Check the model card for requirements."),
+    node("small", "Check free GPU memory (VRAM) in Colab. Leave room for processing as well as the model."),
     header, form);
 
   let initialized = false;
+  let updateSpace;
   let monitor;
   const busy = { action: false, tracking: false, catalog: false };
+  const batches = new Map();
+  let checking;
   let target;
   let lastRefresh;
   let verified;
@@ -466,6 +605,7 @@ function createPanel() {
   function disk(value) {
     free.textContent = Number.isFinite(value) && value >= 0
       ? `${bytes(value)} free on disk` : "Free disk space unknown";
+    updateSpace?.(value);
   }
 
   function announce(text, warning = false) {
@@ -479,7 +619,17 @@ function createPanel() {
     readings.replaceChildren(...rows);
   }
 
+  function pauseBatch() {
+    const batch = checking || target?.batch;
+    if (!batch?.active) return;
+    batch.active = false;
+    batch.start.textContent = "Resume installation";
+    stop.hidden = true;
+    queue.textContent += " · Remaining files paused";
+  }
+
   function disconnected(error) {
+    pauseBatch();
     if (error instanceof TransferChanged) showReadings();
     bar.hidden = true;
     info.textContent = "";
@@ -505,12 +655,62 @@ function createPanel() {
     }
   }
 
-  async function install(entry, result) {
-    if (form.disabled) return;
+  function resetBatch(batch) {
+    batch.next = 0;
+    batch.last = null;
+    batch.start.textContent = "Install all files";
+    batch.result.textContent = "The session changed. Install all files to check them again.";
+    batch.warnings.replaceChildren();
+  }
+
+  async function install(entry, result, batch) {
+    if (form.disabled || !result.isConnected) return;
+    if (batch?.next) {
+      // Re-check even when the sidebar stayed open during a restart. Only
+      // the same terminal job can vouch for a previously verified prefix.
+      checking = batch;
+      setBusy({ action: true });
+      announce("Checking the previous transfer…");
+      try {
+        const state = await request(api, "/atelier/models/state");
+        checkState(state);
+        if (!batch.active || !root.isConnected) {
+          pauseBatch();
+          announce("Installation paused. Click Resume installation to continue.");
+          return;
+        }
+        if (state.status === "running") {
+          pauseBatch();
+          track();
+          return;
+        }
+        const last = batch.last;
+        if (!last || state.session_id !== last.session_id || state.job !== last.job
+            || state.request_id !== last.request_id || state.status !== last.status) {
+          resetBatch(batch);
+          entry = batch.preset.files[0];
+        }
+      } catch (error) {
+        pauseBatch();
+        announce(error.message + " Click Resume installation to retry.", true);
+        return;
+      } finally {
+        checking = null;
+        setBusy({ action: false });
+      }
+    }
+    submitFile(entry, result, batch);
+  }
+
+  async function submitFile(entry, result, batch) {
     // Keep the request in the panel even if the POST response is lost.
-    if (target) target.result.textContent = "";
-    target = { requestId: newRequestId(), result, file: entry.file || fromLink(entry.url).file };
-    setBusy({ action: true });
+    if (target && !target.batch) target.result.textContent = "";
+    target = { requestId: newRequestId(), result, file: entry.file || fromLink(entry.url).file,
+      batch, index: batch?.next };
+    queue.textContent = batch
+      ? `${batch.preset.name} · File ${batch.next + 1} of ${batch.preset.files.length}` : "";
+    stop.hidden = !batch || batch.next + 1 === batch.preset.files.length;
+    setBusy({ action: true, tracking: false });
     resume.hidden = retry.hidden = true;
     info.textContent = "";
     showReadings();
@@ -521,7 +721,9 @@ function createPanel() {
       target.job = job;
       result.textContent = "Installing…";
       if (root.isConnected) track();
+      else pauseBatch();
     } catch (error) {
+      pauseBatch();
       target.refusal = error.status >= 400 && error.status < 500 ? error.message : null;
       if (!target.refusal || error.status === 409) {
         disconnected(error);
@@ -545,13 +747,34 @@ function createPanel() {
       if (!Array.isArray(state.types) || !Array.isArray(state.selection)) throw new Error(unexpected);
       const types = state.types.filter(segment);
       const selection = state.selection.filter(m => validEntry(m) && m.repo && types.includes(m.type));
-      choices(form, selection, types, install, inspect, setBusy);
+      if (presets.length) updateSpace = guidedChoices(form, types, batches, install, setBusy);
+      choices(form, prepared, selection, types, install, inspect, setBusy);
       initialized = true;
     }
     disk(state.free);
+    // The server retains its last transfer until restart. A fresh session
+    // cannot inherit any verified prefix, including for a different version.
+    for (const batch of batches.values()) {
+      if (!batch.next) continue;
+      const last = batch.last;
+      if (state.status === "idle" || state.session_id !== last.session_id || state.job < last.job
+          || (state.job === last.job && state.request_id !== last.request_id)) {
+        if (target?.batch === batch) {
+          pauseBatch();
+          target.settled = true;
+          target.refusal = "The session changed.";
+          queue.textContent = "";
+        }
+        resetBatch(batch);
+      }
+    }
     // A definitive refusal does not replace the last transfer known to the server.
-    if (target?.settled && !target.refusal && !matchesTarget(state)) target = null;
+    if (target?.settled && !target.refusal && !matchesTarget(state)) {
+      target = null;
+      queue.textContent = "";
+    }
     if (!matchesTarget(state)) {
+      pauseBatch();
       if (!target.settled) target.result.textContent = unconfirmed;
       const observed = {
         idle: "No transfer in progress.",
@@ -576,22 +799,57 @@ function createPanel() {
     if (target) {
       target.job = state.job;
       target.settled = state.status !== "running";
+      if (target.batch && target.settled) {
+        const { session_id, job, request_id, status } = state;
+        target.batch.last = { session_id, job, request_id, status };
+      }
       if (!target.settled) target.result.textContent = "Installing…";
     }
-    const file = target ? target.file + " · " : "";
+    const file = target && !target.batch ? target.file + " · " : "";
     if (state.status === "running") {
       announce(file + message(state.message, "Downloading…"));
     } else if (state.status === "error") {
+      pauseBatch();
       const reason = message(state.message, "Installation failed. Check the file and try again.");
       if (target) target.result.textContent = reason;
       announce(file + reason, true);
-    } else if (state.status === "done") {
+    } else if (state.status === "done" && !target?.batch) {
       verified = file + message(state.message, "Model verified and installed.");
       if (target) target.result.textContent = "Installed and verified";
       announce(verified);
-    } else {
+    } else if (state.status === "idle") {
       announce("Ready to install.");
     }
+  }
+
+  function finishFile(state) {
+    const { batch, index, result } = target;
+    const count = batch.preset.files.length;
+    // Reopening the panel can report the same completed job again.
+    if (batch.next === index) {
+      batch.next++;
+      const notice = message(state.message, "");
+      if (notice.includes("Drive") && !notice.endsWith("Drive copy verified.")) {
+        batch.warnings.append(node("small", `File ${index + 1} · ${notice}`, "warning"));
+      }
+    }
+    result.textContent = count === 1 ? "File verified." : `${batch.next} of ${count} files verified.`;
+    if (batch.next === count) {
+      batch.active = false;
+      batch.start.textContent = "Verify installation";
+      queue.textContent = batch.preset.name;
+      stop.hidden = true;
+      verified = result.textContent;
+      return true;
+    }
+    if (batch.active && root.isConnected) {
+      submitFile(batch.preset.files[batch.next], result, batch);
+    } else {
+      pauseBatch();
+      announce(result.textContent + " Resume installation when ready.");
+      setBusy({ tracking: false });
+    }
+    return false;
   }
 
   async function refresh() {
@@ -622,11 +880,14 @@ function createPanel() {
     resume.hidden = retry.hidden = true;
     try {
       const state = await followDownload(api, undefined, next => {
-        if (!root.isConnected) monitor.abort();
-        else showState(next);
+        if (!root.isConnected) {
+          pauseBatch();
+          monitor.abort();
+        } else showState(next);
       }, signal);
       if (signal.aborted) return;
       if (state.status === "done" && matchesTarget(state)) {
+        if (target?.batch && !finishFile(state)) return;
         if (lastRefresh?.job !== state.job || lastRefresh.requestId !== state.request_id) {
           lastRefresh = { job: state.job, requestId: state.request_id };
           await refresh();
@@ -643,10 +904,12 @@ function createPanel() {
   return {
     render(container) {
       if (root.parentNode === container) return;
+      pauseBatch();
       container.replaceChildren(root);
       if (!busy.action) track();
     },
     destroy() {
+      pauseBatch();
       monitor?.abort();
       root.remove();
     },

@@ -31,18 +31,22 @@ def child_environment():
             "XDG_CACHE_HOME": ".cache", "PYTHONDONTWRITEBYTECODE": "1", "PYTHONNOUSERSITE": "1"}
 
 
-def install_extension(root, files):
+def install_extension(root, files, *, check_only=False):
     """Install only the three embedded source files without replacing existing code."""
-    conflict = "Unexpected or modified extension directory. Start a fresh session."
+    conflict = ("Unexpected or modified extension directory. Save your results and open the "
+                "updated notebook in a fresh session.")
     if (set(files) != EXTENSION_NAMES or any(not isinstance(s, str) or not s for s in files.values())
             or root.resolve() != root.absolute()):
         raise LaunchError(conflict)
     nodes = root / "custom_nodes"
     if nodes.is_symlink() or (nodes.exists() and not nodes.is_dir()):
         raise LaunchError(conflict)
-    nodes.mkdir(parents=True, exist_ok=True)
+    if check_only and (not nodes.exists() or not any(nodes.iterdir())):
+        return
+    if not check_only:
+        nodes.mkdir(parents=True, exist_ok=True)
     target = nodes / "atelier_models"
-    if not any(nodes.iterdir()):
+    if not check_only and not any(nodes.iterdir()):
         # Keep the staging directory outside ComfyUI's search paths.
         with tempfile.TemporaryDirectory(dir=root) as temp:
             source = Path(temp) / "atelier_models"
@@ -111,7 +115,8 @@ def verify_checkout(app):
             or not (app / "main.py").is_file() or not (app / "requirements.txt").is_file()
             or _git(app, "--no-optional-locks", "rev-parse", "HEAD") != COMFY_REF
             or _git(app, "--no-optional-locks", "status", "--porcelain")):
-        raise LaunchError("ComfyUI source differs from the expected version. Start a fresh session.")
+        raise LaunchError("ComfyUI source differs from the expected version. Save your results "
+                          "and open the updated notebook in a fresh session.")
 
 
 def checkout(root):
@@ -152,7 +157,7 @@ def install(root):
 
 
 def proxy_origin(url):
-    # Use the same proxyPort result for the link and the exact CORS origin.
+    # Use the same proxyPort result for the iframe and the exact CORS origin.
     if not isinstance(url, str) or not re.fullmatch(
         r"https://[a-z0-9.-]+(?::[0-9]{1,5})?/?", url, re.ASCII | re.IGNORECASE
     ):
@@ -176,9 +181,31 @@ class Server:
         self.process = None
         self.proxy = None
         self.launch_notice = ""
+        self.external = None  # Optional external tab opened for this server.
 
     def running(self):
         return self.process is not None and self.process.poll() is None
+
+    def stop_external(self):
+        access, self.external = self.external, None
+        if access is not None:
+            access.stop()
+
+    def window_url(self, resolve_proxy):
+        """Resolve an optional tab only for the running iframe's private origin."""
+        if not self.running():
+            raise LaunchError("ComfyUI is not running.")
+        process = self.process
+        expected = proxy_origin(self.proxy)
+        # Colab's deprecated serve_kernel_port_as_window omits the iframe's
+        # cache option. Resolve separately without changing the server's CORS.
+        url = resolve_proxy(
+            "google.colab.kernel.accessAllowed ? "
+            f"google.colab.kernel.proxyPort({self.port}) : null"
+        )
+        if proxy_origin(url) != expected or self.process is not process or not self.running():
+            raise LaunchError("Private tab unavailable.")
+        return url.rstrip("/") + "/"
 
     def _check_port(self):
         with socket.socket() as sock:
@@ -245,6 +272,7 @@ class Server:
               drive_dir=None, save_to_drive=False, token=None, timeout=180):
         if self.running():
             return self.proxy
+        self.stop_external()  # An old tunnel must never outlive its server.
         self.proxy = None
         self._check_port()
         if os.path.lexists(app / "extra_model_paths.yaml"):
@@ -263,7 +291,12 @@ class Server:
             args.append("--cpu")
         origin = url = None
         if resolve_proxy is not None:
-            url = resolve_proxy(f"google.colab.kernel.proxyPort({self.port})")
+            # Match Colab's uncached serve_kernel_port_as_iframe. Calling the
+            # display helper afterwards would resolve the proxy a second time.
+            url = resolve_proxy(
+                "google.colab.kernel.accessAllowed ? "
+                f"google.colab.kernel.proxyPort({self.port}, {{cache: false}}) : null"
+            )
             origin = proxy_origin(url)
             args.extend(["--enable-cors-header", origin])
         elif not cpu:
@@ -303,13 +336,16 @@ class Server:
         return self.proxy
 
     def stop(self):
-        if self.running():
-            self.process.terminate()
-            try:
-                self.process.wait(timeout=8)
-            except subprocess.TimeoutExpired:
-                self.process.kill()
-                self.process.wait(timeout=5)
-        self.process = None
-        self.proxy = None
-        self.launch_notice = ""
+        try:
+            self.stop_external()  # Revoke outside access before ComfyUI goes away.
+        finally:
+            if self.running():
+                self.process.terminate()
+                try:
+                    self.process.wait(timeout=8)
+                except subprocess.TimeoutExpired:
+                    self.process.kill()
+                    self.process.wait(timeout=5)
+            self.process = None
+            self.proxy = None
+            self.launch_notice = ""

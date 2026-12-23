@@ -1,6 +1,8 @@
 """Offline download engine tests."""
 
+import errno
 import hashlib
+import http.client
 import io
 import json
 import re
@@ -11,6 +13,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -64,7 +67,7 @@ def test_reject_unsafe_fields(change):
 @pytest.mark.parametrize("url", [
     URL.replace("https", "http"), URL.replace(".co/", ".co.invalid/"),
     URL.replace(".co/", ".co@host.invalid/"), URL.replace(".co/", ".co:443/"),
-    URL.replace("/resolve/", "/blob/"), URL + "?download=1", URL + "#fragment",
+    URL.replace("/resolve/", "/blob/"), URL + "?download=1", URL + "?download=true", URL + "#fragment",
     URL + "\n", URL.replace("main", "%2e%2e"), URL.replace("nested", ".."),
 ])
 def test_reject_noncanonical_urls(url):
@@ -174,14 +177,22 @@ def hub(monkeypatch):
     return network
 
 
-@pytest.mark.parametrize("host", ["cas-bridge.xethub.hf.co", "us.aws.cdn.hf.co", "eu.aws.cdn.hf.co"])
+@pytest.mark.parametrize("host", [
+    "cas-bridge.xethub.hf.co", "eu.aws.cdn.hf.co",
+    "aws.cdn.hf.co", "us.aws.cdn.hf.co", "us-east-1.aws.cdn.hf.co", "us-west-2.aws.cdn.hf.co",
+    "eu-west-3.aws.cdn.hf.co", "ap-southeast-1.aws.cdn.hf.co",
+    "us.gcp.cdn.hf.co", "us-east1.us.gcp.cdn.hf.co", "us-central1.us.gcp.cdn.hf.co",
+    "us-west4.us.gcp.cdn.hf.co", "europe-west4.us.gcp.cdn.hf.co", "asia-southeast1.us.gcp.cdn.hf.co",
+])
 def test_metadata_and_token_boundary(hub, host):
-    hub.replies = [hub_head(), Response(307, {"Location": "/renamed"}),
-                   Response(302, {"Location": f"https://{host}/payload"}), Response(200, data=DATA)]
+    location = f"https://{host}/payload?temporary=fake"
+    hub.replies = [hub_head(Location=location), Response(307, {"Location": "/renamed"}),
+                   Response(302, {"Location": location}), Response(200, data=DATA)]
     assert m._metadata(SPEC, "synthetic") == (COMMIT, len(DATA), DIGEST)
     with m._request("GET", URL.replace("main", COMMIT), "synthetic") as response:
         assert response.read() == DATA
     assert [r[0] for r in hub.requests] == ["huggingface.co"] * 3 + [host]
+    assert [r[1] for r in hub.requests] == ["HEAD", "GET", "GET", "GET"]
     assert [r[-1].get("Authorization") for r in hub.requests] == ["Bearer synthetic"] * 3 + [None]
 
 
@@ -227,6 +238,8 @@ def test_exact_size_must_be_safe_for_javascript(hub):
 
 @pytest.mark.parametrize("location", ["http://huggingface.co/file", "//untrusted.invalid",
                                      "https://us.aws.cdn.hf.co.invalid/", "https://x.us.aws.cdn.hf.co/",
+                                     "https://us.gcp.cdn.hf.co.invalid/", "https://x.us.gcp.cdn.hf.co/",
+                                     "https://evil.cdn.hf.co/", "https://us.gcp.cdn.hf.co:443/",
                                      "https://huggingface.co.invalid/", "https://u@huggingface.co/",
                                      "https://untrusted.invalid/", "/bad\nvalue", "", "file:///x"])
 def test_redirect_refused(hub, location):
@@ -241,6 +254,17 @@ def test_bounded_redirects(hub):
     with pytest.raises(m.ModelError, match="[Rr]edirect"):
         m._metadata(SPEC, None)
     assert len(hub.requests) <= 6
+
+
+def test_retry_keeps_hop_limit_and_does_not_restore_auth_on_redirect(hub, monkeypatch):
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    hub.replies = [Response(502), Response(302, {"Location": CDN}),
+                   Response(302, {"Location": URL})] + [
+                       Response(307, {"Location": "/again"}) for _ in range(4)]
+    with pytest.raises(m.ModelError, match="redirect"), m._request("GET", URL, "synthetic"):
+        pytest.fail("Redirect budget exceeded")
+    assert len(hub.requests) == 6
+    assert all("Authorization" not in request[-1] for request in hub.requests[2:])
 
 
 @pytest.mark.parametrize("change", [{"X-Repo-Commit": None}, {"X-Repo-Commit": "main"},
@@ -276,6 +300,22 @@ def test_redacted_network_error(hub, capsys):
     assert CDN not in visible and "temporary=fake" not in visible
 
 
+@pytest.mark.parametrize("failure", [Response(503), TimeoutError(CDN), ConnectionResetError(CDN)])
+def test_retry_once_before_response_without_reading_token(hub, monkeypatch, failure):
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    hub.replies = [failure, hub_head()]
+    assert m.inspect_model(ENTRY, token_provider=lambda: pytest.fail("public")) == len(DATA)
+    assert len(hub.requests) == 2 and hub.requests[0] == hub.requests[1]
+
+
+@pytest.mark.parametrize("status", [429, 503])
+def test_respect_retry_after_without_requesting_credentials(hub, status):
+    hub.replies = [Response(status, {"Retry-After": "120"}, CDN.encode())]
+    with pytest.raises(m.ModelError, match=str(status)) as failure:
+        m.inspect_model(ENTRY, token_provider=lambda: pytest.fail("public"))
+    assert len(hub.requests) == 1 and CDN not in str(failure.value)
+
+
 def test_colab_secret_is_optional(monkeypatch):
     import sys
     from unittest.mock import Mock
@@ -293,6 +333,64 @@ def stream(hub, monkeypatch):
     monkeypatch.setattr(shutil, "which", lambda _: None)
     hub.replies = [hub_head(), Response(200, data=DATA)]
     return hub
+
+
+def test_renew_refused_cdn_link_from_pinned_revision_only(stream, tmp_path, monkeypatch):
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    stream.replies = [Response(401), hub_head(), Response(302, {"Location": CDN}), Response(403),
+                      Response(302, {"Location": CDN + "2"}), Response(200, data=DATA)]
+    assert m.download_model(ENTRY, tmp_path, token_provider=lambda: "synthetic").read_bytes() == DATA
+    assert stream.requests[2] == stream.requests[4]
+    assert COMMIT in stream.requests[4][2]
+    assert [r[-1].get("Authorization") for r in stream.requests] == [
+        None, "Bearer synthetic", "Bearer synthetic", None, "Bearer synthetic", None]
+
+
+def test_large_resume_keeps_exact_bounds_and_uses_fresh_link(stream, monkeypatch):
+    start = 2**33 + 3
+    size = start + len(DATA)
+    span = f"bytes {start}-{size-1}/{size}"
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    stream.replies = [Response(302, {"Location": CDN}), Response(502),
+                      Response(302, {"Location": CDN + "2"}),
+                      Response(206, {"Content-Range": span, "Content-Length": str(len(DATA)),
+                                     "Content-Encoding": "Identity"}, DATA)]
+    with m._data(URL.replace("main", COMMIT), None, size, f"bytes={start}-") as (reader, n, actual):
+        assert actual == span and n == len(DATA) and reader.read(n) == DATA
+    assert [r[-1]["Range"] for r in stream.requests] == [f"bytes={start}-"] * 4
+    assert stream.requests[0] == stream.requests[2]
+
+
+def test_local_write_failure_is_not_an_http_interruption(stream, tmp_path, monkeypatch):
+    import traceback
+
+    def full(*_):
+        raise OSError(errno.ENOSPC, CDN)
+
+    monkeypatch.setattr(m, "_copy", full)
+    with pytest.raises(m.ModelError) as failure:
+        m.download_model(ENTRY, tmp_path)
+    assert "disk space" in str(failure.value)
+    assert CDN not in "".join(traceback.format_exception(failure.value))
+    assert len(stream.requests) == 2 and not (tmp_path / "vae" / FILE).exists()
+
+
+def test_remote_read_timeout_preserves_verified_resume_boundary(stream, tmp_path):
+    class Timeout(Response):
+        def read(self, length):
+            if self.tell():
+                raise TimeoutError(CDN)
+            return super().read(4)
+
+    stream.replies[1] = Timeout(200, data=DATA)
+    with pytest.raises(m.ModelError, match="timed out") as failure:
+        m.download_model(ENTRY, tmp_path)
+    assert CDN not in str(failure.value) and len(stream.requests) == 2
+    assert (tmp_path / "vae" / (FILE + ".part")).read_bytes() == DATA[:4]
+    stream.replies = [hub_head(), Response(206, {"Content-Range": f"bytes 4-{len(DATA)-1}/{len(DATA)}"},
+                                           DATA[4:])]
+    assert m.download_model(ENTRY, tmp_path).read_bytes() == DATA
+    assert stream.requests[-1][-1]["Range"] == "bytes=4-"
 
 
 def test_download_and_cache(stream, tmp_path, capsys):
@@ -805,6 +903,113 @@ def test_aria2_failure_before_creation_leaves_no_receipt(hub, tmp_path, monkeypa
     with pytest.raises(m.ModelError):
         m.download_model(ENTRY, tmp_path)
     assert not list((tmp_path / "vae").iterdir())
+
+
+def relay_get(address):
+    target = urlsplit(address)
+    connection = http.client.HTTPConnection(target.hostname, target.port, timeout=3)
+    try:
+        connection.request("GET", target.path)
+        with connection.getresponse() as response:
+            response.read(len(DATA))
+            return response.status
+    finally:
+        connection.close()
+
+
+@pytest.mark.parametrize("last, issue", [(404, m.Issue.MISSING), (429, m.Issue.LIMIT)])
+def test_relay_reports_latest_failure_and_stops_after_rate_limit(hub, last, issue):
+    hub.replies = [Response(503, {"Retry-After": "30"}), Response(200, data=DATA), Response(last)]
+    with m._relay(URL, None, len(DATA)) as (server, address):
+        assert relay_get(address) == 502 and server.failure.issue == m.Issue.SERVICE
+        assert relay_get(address) == 200
+        assert relay_get(address) == 502 and server.failure.issue == issue
+        if last == 429:
+            # A different segment already in flight can finish after the rate limit.
+            server.record_failure(m.ModelError(m.Issue.TIMEOUT))
+            assert relay_get(address) == 429
+    assert len(hub.requests) == 3 and not hub.replies
+
+
+def test_aria2_closing_a_segment_does_not_signal_relay_failure(hub, monkeypatch, capsys):
+    def disconnected(*args):
+        raise BrokenPipeError(CDN)
+
+    hub.replies = [Response(200, data=DATA)]
+    monkeypatch.setattr(m, "_copy", disconnected)
+    with m._relay(URL, None, len(DATA)) as (server, address):
+        assert relay_get(address) == 200
+    assert server.failure is None
+    assert CDN not in str(capsys.readouterr())
+
+
+def test_relay_still_reports_an_upstream_disconnect(hub):
+    class Disconnected(Response):
+        def read(self, length):
+            raise ConnectionResetError(CDN)
+
+    hub.replies = [Disconnected(200)]
+    with m._relay(URL, None, len(DATA)) as (server, address):
+        assert relay_get(address) == 200  # Headers were already sent.
+    assert str(server.failure) == "Connection to Hugging Face interrupted."
+
+
+@pytest.mark.parametrize("resume", [False, True])
+def test_unusable_aria2_only_falls_back_on_clean_start(stream, tmp_path, monkeypatch, resume):
+    cache = m._Cache(tmp_path, SPEC, True)
+    if resume:
+        cache.record_state(COMMIT, len(DATA), DIGEST, "aria2")
+        cache.part.write_bytes(DATA[:4])
+        cache.control.write_bytes(b"unfinished")
+        before = {p.name: p.read_bytes() for p in cache.path.parent.iterdir()}
+
+    def blocked(*args, **kwargs):
+        raise PermissionError(errno.EACCES, CDN)
+
+    monkeypatch.setattr(shutil, "which", lambda _: "aria2c")
+    monkeypatch.setattr(subprocess, "Popen", blocked)
+    if resume:
+        with pytest.raises(m.ModelError, match="aria2") as failure:
+            m.download_model(ENTRY, tmp_path)
+        assert CDN not in str(failure.value) and len(stream.requests) == 1
+        assert {p.name: p.read_bytes() for p in cache.path.parent.iterdir()} == before
+    else:
+        assert m.download_model(ENTRY, tmp_path).read_bytes() == DATA
+        assert json.loads(cache.receipt.read_bytes())["mode"] == "complete"
+        assert not cache.control.exists() and not cache.part.exists()
+
+
+def test_cannot_adopt_competing_partial_during_aria2_fallback(stream, tmp_path, monkeypatch):
+    part = tmp_path / "vae" / (FILE + ".part")
+
+    def blocked(*args, **kwargs):
+        part.write_bytes(b"unrelated")
+        raise FileNotFoundError(CDN)
+
+    monkeypatch.setattr(shutil, "which", lambda _: "aria2c")
+    monkeypatch.setattr(subprocess, "Popen", blocked)
+    with pytest.raises(m.ModelError, match="changed"):
+        m.download_model(ENTRY, tmp_path)
+    assert part.read_bytes() == b"unrelated" and len(stream.requests) == 1
+
+
+@pytest.mark.parametrize("exit_code, expected", [
+    (9, "disk space"), (10, "resume data"), (13, "already exists"), (17, "storage"),
+])
+def test_aria2_local_failures_are_reported_without_process_output(stream, monkeypatch, tmp_path,
+                                                                exit_code, expected, capsys):
+    @contextmanager
+    def failed(*args, **kwargs):
+        yield SimpleNamespace(stdin=io.StringIO(), stdout=io.StringIO(CDN),
+                              wait=lambda: exit_code, poll=lambda: exit_code)
+
+    monkeypatch.setattr(shutil, "which", lambda _: "aria2c")
+    monkeypatch.setattr(subprocess, "Popen", failed)
+    with pytest.raises(m.ModelError) as failure:
+        m.download_model(ENTRY, tmp_path)
+    assert expected in str(failure.value)
+    assert CDN not in str(failure.value) + str(capsys.readouterr())
+    assert len(stream.requests) == 1 and not list((tmp_path / "vae").iterdir())
 
 
 @pytest.mark.parametrize("target", ["model", "receipt"])

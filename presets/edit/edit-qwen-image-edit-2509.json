@@ -1,0 +1,367 @@
+{
+  "id": "edit-qwen-image-edit-2509",
+  "task": "edit",
+  "name": "Qwen Image Edit 2509 FP8",
+  "description": "Give a written instruction to change one part of your image and specify what to keep.",
+  "requirements": "Reserve 31 GB of disk space for the files and choose a runtime with high RAM and GPU memory.",
+  "files": [
+    {
+      "type": "diffusion_models",
+      "repo": "Comfy-Org/Qwen-Image-Edit",
+      "revision": "f68ace85e60b4a02a323e394253731947657b7d2",
+      "file": "split_files/diffusion_models/qwen_image_edit_2509_fp8_e4m3fn.safetensors",
+      "size": 20430698424,
+      "sha256": "318568f61951ab9da21100c7b896e3c1da67f0d2efad6421545e022cfaa2b2b4"
+    },
+    {
+      "type": "text_encoders",
+      "repo": "Comfy-Org/Qwen-Image",
+      "revision": "1f12b17be14c89b026c51a91d67c32f84bb047bc",
+      "file": "split_files/text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors",
+      "size": 9384670680,
+      "sha256": "cb5636d852a0ea6a9075ab1bef496c0db7aef13c02350571e388aea959c5c0b4"
+    },
+    {
+      "type": "vae",
+      "repo": "Comfy-Org/Qwen-Image",
+      "revision": "1f12b17be14c89b026c51a91d67c32f84bb047bc",
+      "file": "split_files/vae/qwen_image_vae.safetensors",
+      "size": 253806246,
+      "sha256": "a70580f0213e67967ee9c95f05bb400e8fb08307e017a924bf3441223e023d1f"
+    }
+  ],
+  "workflow": {
+    "last_node_id": 16,
+    "last_link_id": 21,
+    "nodes": [
+      {
+        "id": 1,
+        "type": "UNETLoader",
+        "title": "Qwen Image Edit 2509",
+        "pos": [485, 85],
+        "size": [420, 108],
+        "flags": {},
+        "order": 0,
+        "mode": 0,
+        "inputs": [],
+        "outputs": [
+          { "name": "MODEL", "type": "MODEL", "links": [14], "slot_index": 0 }
+        ],
+        "properties": { "Node name for S&R": "UNETLoader" },
+        "widgets_values": ["qwen_image_edit_2509_fp8_e4m3fn.safetensors", "default"]
+      },
+      {
+        "id": 2,
+        "type": "CLIPLoader",
+        "title": "Qwen vision and text encoder",
+        "pos": [30, 85],
+        "size": [385, 141],
+        "flags": {},
+        "order": 1,
+        "mode": 0,
+        "inputs": [],
+        "outputs": [
+          { "name": "CLIP", "type": "CLIP", "links": [4, 6], "slot_index": 0 }
+        ],
+        "properties": { "Node name for S&R": "CLIPLoader" },
+        "widgets_values": ["qwen_2.5_vl_7b_fp8_scaled.safetensors", "qwen_image", "default"]
+      },
+      {
+        "id": 3,
+        "type": "VAELoader",
+        "title": "Qwen image VAE",
+        "pos": [30, 1020],
+        "size": [385, 70],
+        "flags": {},
+        "order": 2,
+        "mode": 0,
+        "inputs": [],
+        "outputs": [
+          { "name": "VAE", "type": "VAE", "links": [3, 20], "slot_index": 0 }
+        ],
+        "properties": { "Node name for S&R": "VAELoader" },
+        "widgets_values": ["qwen_image_vae.safetensors"]
+      },
+      {
+        "id": 4,
+        "type": "LoadImage",
+        "title": "1 · Upload an image",
+        "pos": [30, 315],
+        "size": [385, 345],
+        "flags": {},
+        "order": 3,
+        "mode": 0,
+        "inputs": [],
+        "outputs": [
+          { "name": "IMAGE", "type": "IMAGE", "links": [1], "slot_index": 0 },
+          { "name": "MASK", "type": "MASK", "links": [], "slot_index": 1 }
+        ],
+        "properties": { "Node name for S&R": "LoadImage" },
+        "widgets_values": [""]
+      },
+      {
+        "id": 5,
+        "type": "ImageScaleToTotalPixels",
+        "title": "Fit to 1 MP without cropping",
+        "pos": [30, 760],
+        "size": [385, 145],
+        "flags": {},
+        "order": 4,
+        "mode": 0,
+        "inputs": [
+          { "name": "image", "type": "IMAGE", "link": 1 }
+        ],
+        "outputs": [
+          { "name": "IMAGE", "type": "IMAGE", "links": [2, 5, 7], "slot_index": 0 }
+        ],
+        "properties": { "Node name for S&R": "ImageScaleToTotalPixels" },
+        "widgets_values": ["area", 1, 8]
+      },
+      {
+        "id": 6,
+        "type": "VAEEncode",
+        "title": "Encode one shared reference",
+        "pos": [485, 980],
+        "size": [340, 80],
+        "flags": {},
+        "order": 5,
+        "mode": 0,
+        "inputs": [
+          { "name": "pixels", "type": "IMAGE", "link": 2 },
+          { "name": "vae", "type": "VAE", "link": 3 }
+        ],
+        "outputs": [
+          { "name": "LATENT", "type": "LATENT", "links": [9, 11, 18], "slot_index": 0 }
+        ],
+        "properties": { "Node name for S&R": "VAEEncode" },
+        "widgets_values": []
+      },
+      {
+        "id": 7,
+        "type": "TextEncodeQwenImageEditPlus",
+        "title": "2 · Write one change and what to keep",
+        "pos": [485, 315],
+        "size": [420, 250],
+        "flags": {},
+        "order": 6,
+        "mode": 0,
+        "inputs": [
+          { "name": "clip", "type": "CLIP", "link": 4 },
+          { "name": "vae", "type": "VAE", "link": null },
+          { "name": "image1", "type": "IMAGE", "link": 5 },
+          { "name": "image2", "type": "IMAGE", "link": null },
+          { "name": "image3", "type": "IMAGE", "link": null }
+        ],
+        "outputs": [
+          { "name": "CONDITIONING", "type": "CONDITIONING", "links": [8], "slot_index": 0 }
+        ],
+        "properties": { "Node name for S&R": "TextEncodeQwenImageEditPlus" },
+        "widgets_values": [""]
+      },
+      {
+        "id": 8,
+        "type": "TextEncodeQwenImageEditPlus",
+        "title": "Optional · What to avoid",
+        "pos": [485, 660],
+        "size": [420, 215],
+        "flags": {},
+        "order": 7,
+        "mode": 0,
+        "inputs": [
+          { "name": "clip", "type": "CLIP", "link": 6 },
+          { "name": "vae", "type": "VAE", "link": null },
+          { "name": "image1", "type": "IMAGE", "link": 7 },
+          { "name": "image2", "type": "IMAGE", "link": null },
+          { "name": "image3", "type": "IMAGE", "link": null }
+        ],
+        "outputs": [
+          { "name": "CONDITIONING", "type": "CONDITIONING", "links": [10], "slot_index": 0 }
+        ],
+        "properties": { "Node name for S&R": "TextEncodeQwenImageEditPlus" },
+        "widgets_values": [""]
+      },
+      {
+        "id": 9,
+        "type": "ReferenceLatent",
+        "title": "Reference for the instruction",
+        "pos": [970, 315],
+        "size": [265, 80],
+        "flags": {},
+        "order": 8,
+        "mode": 0,
+        "inputs": [
+          { "name": "conditioning", "type": "CONDITIONING", "link": 8 },
+          { "name": "latent", "type": "LATENT", "link": 9 }
+        ],
+        "outputs": [
+          { "name": "CONDITIONING", "type": "CONDITIONING", "links": [12], "slot_index": 0 }
+        ],
+        "properties": { "Node name for S&R": "ReferenceLatent" },
+        "widgets_values": []
+      },
+      {
+        "id": 10,
+        "type": "ReferenceLatent",
+        "title": "Reference for exclusions",
+        "pos": [970, 660],
+        "size": [265, 80],
+        "flags": {},
+        "order": 9,
+        "mode": 0,
+        "inputs": [
+          { "name": "conditioning", "type": "CONDITIONING", "link": 10 },
+          { "name": "latent", "type": "LATENT", "link": 11 }
+        ],
+        "outputs": [
+          { "name": "CONDITIONING", "type": "CONDITIONING", "links": [13], "slot_index": 0 }
+        ],
+        "properties": { "Node name for S&R": "ReferenceLatent" },
+        "widgets_values": []
+      },
+      {
+        "id": 11,
+        "type": "FluxKontextMultiReferenceLatentMethod",
+        "title": "Keep the reference aligned",
+        "pos": [1290, 315],
+        "size": [345, 100],
+        "flags": {},
+        "order": 10,
+        "mode": 0,
+        "inputs": [
+          { "name": "conditioning", "type": "CONDITIONING", "link": 12 }
+        ],
+        "outputs": [
+          { "name": "CONDITIONING", "type": "CONDITIONING", "links": [16], "slot_index": 0 }
+        ],
+        "properties": { "Node name for S&R": "FluxKontextMultiReferenceLatentMethod" },
+        "widgets_values": ["index_timestep_zero"]
+      },
+      {
+        "id": 12,
+        "type": "FluxKontextMultiReferenceLatentMethod",
+        "title": "Keep the reference aligned",
+        "pos": [1290, 660],
+        "size": [345, 100],
+        "flags": {},
+        "order": 11,
+        "mode": 0,
+        "inputs": [
+          { "name": "conditioning", "type": "CONDITIONING", "link": 13 }
+        ],
+        "outputs": [
+          { "name": "CONDITIONING", "type": "CONDITIONING", "links": [17], "slot_index": 0 }
+        ],
+        "properties": { "Node name for S&R": "FluxKontextMultiReferenceLatentMethod" },
+        "widgets_values": ["index_timestep_zero"]
+      },
+      {
+        "id": 13,
+        "type": "CFGNorm",
+        "title": "Normalize guidance",
+        "pos": [970, 85],
+        "size": [300, 116],
+        "flags": {},
+        "order": 12,
+        "mode": 0,
+        "inputs": [
+          { "name": "model", "type": "MODEL", "link": 14 }
+        ],
+        "outputs": [
+          { "name": "patched_model", "type": "MODEL", "links": [15], "slot_index": 0 }
+        ],
+        "properties": { "Node name for S&R": "CFGNorm" },
+        "widgets_values": [1, false]
+      },
+      {
+        "id": 14,
+        "type": "KSampler",
+        "title": "Apply the instruction",
+        "pos": [1700, 315],
+        "size": [335, 315],
+        "flags": {},
+        "order": 13,
+        "mode": 0,
+        "inputs": [
+          { "name": "model", "type": "MODEL", "link": 15 },
+          { "name": "positive", "type": "CONDITIONING", "link": 16 },
+          { "name": "negative", "type": "CONDITIONING", "link": 17 },
+          { "name": "latent_image", "type": "LATENT", "link": 18 }
+        ],
+        "outputs": [
+          { "name": "LATENT", "type": "LATENT", "links": [19], "slot_index": 0 }
+        ],
+        "properties": { "Node name for S&R": "KSampler" },
+        "widgets_values": [0, "randomize", 40, 4, "euler", "simple", 1]
+      },
+      {
+        "id": 15,
+        "type": "VAEDecode",
+        "title": "Decode the result",
+        "pos": [1700, 900],
+        "size": [300, 85],
+        "flags": {},
+        "order": 14,
+        "mode": 0,
+        "inputs": [
+          { "name": "samples", "type": "LATENT", "link": 19 },
+          { "name": "vae", "type": "VAE", "link": 20 }
+        ],
+        "outputs": [
+          { "name": "IMAGE", "type": "IMAGE", "links": [21], "slot_index": 0 }
+        ],
+        "properties": { "Node name for S&R": "VAEDecode" },
+        "widgets_values": []
+      },
+      {
+        "id": 16,
+        "type": "PreviewImage",
+        "title": "3 · Click Run, then right-click to save",
+        "pos": [2110, 315],
+        "size": [430, 530],
+        "flags": {},
+        "order": 15,
+        "mode": 0,
+        "inputs": [
+          { "name": "images", "type": "IMAGE", "link": 21 }
+        ],
+        "outputs": [
+          { "name": "images", "type": "IMAGE", "links": [], "slot_index": 0 }
+        ],
+        "properties": { "Node name for S&R": "PreviewImage" },
+        "widgets_values": []
+      }
+    ],
+    "links": [
+      [1, 4, 0, 5, 0, "IMAGE"],
+      [2, 5, 0, 6, 0, "IMAGE"],
+      [3, 3, 0, 6, 1, "VAE"],
+      [4, 2, 0, 7, 0, "CLIP"],
+      [5, 5, 0, 7, 2, "IMAGE"],
+      [6, 2, 0, 8, 0, "CLIP"],
+      [7, 5, 0, 8, 2, "IMAGE"],
+      [8, 7, 0, 9, 0, "CONDITIONING"],
+      [9, 6, 0, 9, 1, "LATENT"],
+      [10, 8, 0, 10, 0, "CONDITIONING"],
+      [11, 6, 0, 10, 1, "LATENT"],
+      [12, 9, 0, 11, 0, "CONDITIONING"],
+      [13, 10, 0, 12, 0, "CONDITIONING"],
+      [14, 1, 0, 13, 0, "MODEL"],
+      [15, 13, 0, 14, 0, "MODEL"],
+      [16, 11, 0, 14, 1, "CONDITIONING"],
+      [17, 12, 0, 14, 2, "CONDITIONING"],
+      [18, 6, 0, 14, 3, "LATENT"],
+      [19, 14, 0, 15, 0, "LATENT"],
+      [20, 3, 0, 15, 1, "VAE"],
+      [21, 15, 0, 16, 0, "IMAGE"]
+    ],
+    "groups": [],
+    "config": {},
+    "extra": {
+      "ds": {
+        "scale": 0.48,
+        "offset": [25, 8]
+      }
+    },
+    "version": 0.4
+  }
+}

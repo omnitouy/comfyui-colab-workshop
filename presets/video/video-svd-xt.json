@@ -1,0 +1,331 @@
+{
+  "id": "video-svd-xt",
+  "task": "video",
+  "name": "Stable Video Diffusion XT",
+  "description": "Animate a still image without a text prompt.",
+  "requirements": "Allow 10 GB for weights and use a high-memory GPU for 25 frames at 1024 × 576.",
+  "files": [
+    {
+      "type": "checkpoints",
+      "repo": "stabilityai/stable-video-diffusion-img2vid-xt",
+      "revision": "9e43909513c6714f1bc78bcb44d96e733cd242aa",
+      "file": "svd_xt.safetensors",
+      "size": 9559625980,
+      "sha256": "b2652c23d64a1da5f14d55011b9b6dce55f2e72e395719f1cd1f8a079b00a451"
+    }
+  ],
+  "workflow": {
+    "last_node_id": 8,
+    "last_link_id": 12,
+    "nodes": [
+      {
+        "id": 1,
+        "type": "ImageOnlyCheckpointLoader",
+        "title": "SVD XT with CLIP Vision and VAE",
+        "pos": [30, 82],
+        "size": [362, 113],
+        "flags": {},
+        "order": 0,
+        "mode": 0,
+        "inputs": [],
+        "outputs": [
+          {
+            "name": "MODEL",
+            "type": "MODEL",
+            "links": [1],
+            "slot_index": 0
+          },
+          {
+            "name": "CLIP_VISION",
+            "type": "CLIP_VISION",
+            "links": [2],
+            "slot_index": 1
+          },
+          {
+            "name": "VAE",
+            "type": "VAE",
+            "links": [4, 10],
+            "slot_index": 2
+          }
+        ],
+        "properties": {
+          "Node name for S&R": "ImageOnlyCheckpointLoader"
+        },
+        "widgets_values": ["svd_xt.safetensors"]
+      },
+      {
+        "id": 2,
+        "type": "LoadImage",
+        "title": "Upload a 16:9 still image, then click Run",
+        "pos": [30, 294],
+        "size": [362, 350],
+        "flags": {},
+        "order": 1,
+        "mode": 0,
+        "inputs": [],
+        "outputs": [
+          {
+            "name": "IMAGE",
+            "type": "IMAGE",
+            "links": [3],
+            "slot_index": 0
+          },
+          {
+            "name": "MASK",
+            "type": "MASK",
+            "links": [],
+            "slot_index": 1
+          }
+        ],
+        "properties": {
+          "Node name for S&R": "LoadImage"
+        },
+        "widgets_values": [""]
+      },
+      {
+        "id": 3,
+        "type": "VideoLinearCFGGuidance",
+        "title": "Increase guidance over time",
+        "pos": [461, 82],
+        "size": [350, 94],
+        "flags": {},
+        "order": 2,
+        "mode": 0,
+        "inputs": [
+          {
+            "name": "model",
+            "type": "MODEL",
+            "link": 1
+          }
+        ],
+        "outputs": [
+          {
+            "name": "MODEL",
+            "type": "MODEL",
+            "links": [5],
+            "slot_index": 0
+          }
+        ],
+        "properties": {
+          "Node name for S&R": "VideoLinearCFGGuidance"
+        },
+        "widgets_values": [1]
+      },
+      {
+        "id": 4,
+        "type": "SVD_img2vid_Conditioning",
+        "title": "Center crop · Keep 25 frames for XT",
+        "pos": [461, 295],
+        "size": [350, 290],
+        "flags": {},
+        "order": 3,
+        "mode": 0,
+        "inputs": [
+          {
+            "name": "clip_vision",
+            "type": "CLIP_VISION",
+            "link": 2
+          },
+          {
+            "name": "init_image",
+            "type": "IMAGE",
+            "link": 3
+          },
+          {
+            "name": "vae",
+            "type": "VAE",
+            "link": 4
+          }
+        ],
+        "outputs": [
+          {
+            "name": "positive",
+            "type": "CONDITIONING",
+            "links": [6],
+            "slot_index": 0
+          },
+          {
+            "name": "negative",
+            "type": "CONDITIONING",
+            "links": [7],
+            "slot_index": 1
+          },
+          {
+            "name": "latent",
+            "type": "LATENT",
+            "links": [8],
+            "slot_index": 2
+          }
+        ],
+        "properties": {
+          "Node name for S&R": "SVD_img2vid_Conditioning"
+        },
+        "widgets_values": [1024, 576, 25, 127, 6, 0]
+      },
+      {
+        "id": 5,
+        "type": "KSampler",
+        "title": "Generate the motion",
+        "pos": [878, 155],
+        "size": [320, 310],
+        "flags": {},
+        "order": 4,
+        "mode": 0,
+        "inputs": [
+          {
+            "name": "model",
+            "type": "MODEL",
+            "link": 5
+          },
+          {
+            "name": "positive",
+            "type": "CONDITIONING",
+            "link": 6
+          },
+          {
+            "name": "negative",
+            "type": "CONDITIONING",
+            "link": 7
+          },
+          {
+            "name": "latent_image",
+            "type": "LATENT",
+            "link": 8
+          }
+        ],
+        "outputs": [
+          {
+            "name": "LATENT",
+            "type": "LATENT",
+            "links": [9],
+            "slot_index": 0
+          }
+        ],
+        "properties": {
+          "Node name for S&R": "KSampler"
+        },
+        "widgets_values": [0, "randomize", 20, 2.5, "euler", "karras", 1]
+      },
+      {
+        "id": 6,
+        "type": "VAEDecode",
+        "title": "Decode frames with the VAE",
+        "pos": [878, 644],
+        "size": [320, 85],
+        "flags": {},
+        "order": 5,
+        "mode": 0,
+        "inputs": [
+          {
+            "name": "samples",
+            "type": "LATENT",
+            "link": 9
+          },
+          {
+            "name": "vae",
+            "type": "VAE",
+            "link": 10
+          }
+        ],
+        "outputs": [
+          {
+            "name": "IMAGE",
+            "type": "IMAGE",
+            "links": [11],
+            "slot_index": 0
+          }
+        ],
+        "properties": {
+          "Node name for S&R": "VAEDecode"
+        },
+        "widgets_values": []
+      },
+      {
+        "id": 7,
+        "type": "CreateVideo",
+        "title": "Assemble the clip at 6 fps",
+        "pos": [1265, 72],
+        "size": [382, 212],
+        "flags": {},
+        "order": 6,
+        "mode": 0,
+        "inputs": [
+          {
+            "name": "images",
+            "type": "IMAGE",
+            "link": 11
+          },
+          {
+            "name": "audio",
+            "type": "AUDIO",
+            "link": null
+          }
+        ],
+        "outputs": [
+          {
+            "name": "VIDEO",
+            "type": "VIDEO",
+            "links": [12],
+            "slot_index": 0
+          }
+        ],
+        "properties": {
+          "Node name for S&R": "CreateVideo"
+        },
+        "widgets_values": [6, "auto", "sRGB", "auto", "none"]
+      },
+      {
+        "id": 8,
+        "type": "SaveVideo",
+        "title": "Preview and save the MP4",
+        "pos": [1265, 367],
+        "size": [382, 398],
+        "flags": {},
+        "order": 7,
+        "mode": 0,
+        "inputs": [
+          {
+            "name": "video",
+            "type": "VIDEO",
+            "link": 12
+          }
+        ],
+        "outputs": [
+          {
+            "name": "video",
+            "type": "VIDEO",
+            "links": [],
+            "slot_index": 0
+          }
+        ],
+        "properties": {
+          "Node name for S&R": "SaveVideo"
+        },
+        "widgets_values": ["video/SVD", "mp4", "auto", "auto"]
+      }
+    ],
+    "links": [
+      [1, 1, 0, 3, 0, "MODEL"],
+      [2, 1, 1, 4, 0, "CLIP_VISION"],
+      [3, 2, 0, 4, 1, "IMAGE"],
+      [4, 1, 2, 4, 2, "VAE"],
+      [5, 3, 0, 5, 0, "MODEL"],
+      [6, 4, 0, 5, 1, "CONDITIONING"],
+      [7, 4, 1, 5, 2, "CONDITIONING"],
+      [8, 4, 2, 5, 3, "LATENT"],
+      [9, 5, 0, 6, 0, "LATENT"],
+      [10, 1, 2, 6, 1, "VAE"],
+      [11, 6, 0, 7, 0, "IMAGE"],
+      [12, 7, 0, 8, 0, "VIDEO"]
+    ],
+    "groups": [],
+    "config": {},
+    "extra": {
+      "ds": {
+        "scale": 0.62,
+        "offset": [20, 10]
+      }
+    },
+    "version": 0.4
+  }
+}

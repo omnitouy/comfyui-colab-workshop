@@ -140,6 +140,7 @@ def test_closed_fd_configuration_and_routes(package):
     assert {(route.method, route.path) for route in routes} == {
         ("GET", BASE + "state"), ("GET", BASE + "catalog"),
         ("POST", BASE + "download"), ("POST", BASE + "inspect"),
+        ("GET", "/userdata/workflows/{name}"),
     }
 
 
@@ -178,7 +179,9 @@ def test_idle_state_only_exposes_normalized_selection(exercise, tmp_path, select
     async def scenario(client, module):
         state = await request(client, "state")
         assert set(state) == {"status", "current", "total", "speed", "message", "events",
-                              "job", "request_id", "selection", "free", "types"}
+                              "job", "request_id", "selection", "free", "types", "session_id"}
+        assert len(bytes.fromhex(state["session_id"])) == 16
+        assert (await request(client, "state"))["session_id"] == state["session_id"]
         assert state["request_id"] is None
         assert state["selection"] == ([ENTRY, dict(ENTRY, type="vae", size=42)] if selection else [])
         assert state["types"] == list(MODEL_TYPES)
@@ -246,6 +249,8 @@ def test_strict_json_and_single_entry_only(exercise):
             for body in ({"selection": True}, {"entries": [ENTRY]}, {"entry": ENTRY, "token": "other"},
                          {"entry": dict(ENTRY, file="../sample.safetensors")},
                          {"entry": dict(DIRECT, url=DIRECT["url"] + "?key=x")},
+                         {"entry": dict(DIRECT, url=DIRECT["url"] + "?download=true")},
+                         {"entry": dict(DIRECT, url=DIRECT["url"].replace("/resolve/", "/blob/"))},
                          {"entry": dict(ENTRY, drive_dir="/other")}, {"entry": dict(ENTRY, type="custom_nodes")}):
                 await request(client, path, 400, json={**body, **extra})
             async with client.get(BASE + path, headers=HEADERS) as response:

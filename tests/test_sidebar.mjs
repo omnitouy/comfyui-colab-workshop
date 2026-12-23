@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import test from "node:test";
 
@@ -16,7 +18,6 @@ const hooks = registerHooks({
 const { app } = await import("../../scripts/app.js");
 const { api } = await import("../../scripts/api.js");
 const sidebar = await import("../colab/extension/web/models.js");
-hooks.deregister();
 
 const entry = {
   repo: "neutral-example/sample-collection", revision: "main",
@@ -25,9 +26,64 @@ const entry = {
 const url = `https://huggingface.co/${entry.repo}/resolve/main/${entry.file}`;
 const direct = { url, type: "vae" };
 const accepted = { status: "running", job: 17, request_id: "a".repeat(32) };
-const idle = { status: "idle", job: 0, request_id: null, selection: [], types: ["checkpoints", "vae"], free: 4096 };
+const idle = { status: "idle", job: 0, request_id: null, session_id: "1".repeat(32),
+  selection: [], types: ["checkpoints", "vae"], free: 4096 };
 const running = { ...idle, ...accepted, current: 50, total: 200, speed: 10, message: "Transfer" };
 const done = { ...running, current: 200, status: "done", message: "Model verified." };
+
+// Use the same literal as the builder, in memory. Keep the unmodified module for manual tests.
+function fixture(task, version) {
+  const files = Array.from({ length: version }, (_, i) => ({
+    ...entry, file: `test/${task}-${version}-${i}.safetensors`, type: i ? "vae" : "checkpoints",
+    revision: "a".repeat(40), sha256: "b".repeat(64), size: 12345 + i,
+    repo: i ? "neutral-example/component" : entry.repo,
+  }));
+  const nodes = files.map(({ file }, i) => ({
+    id: i + 1, type: i ? "VAELoader" : "CheckpointLoaderSimple",
+    widgets_values: [file.split("/").at(-1)],
+  }));
+  if (task !== "create") nodes.push({ type: "LoadImage", widgets_values: [""] });
+  if (task !== "video") nodes.push({ type: "CLIPTextEncode", widgets_values: [""] });
+  return {
+    task, id: `${task}-example-${version}`, name: `${task} Example v${version}`,
+    description: `Effect ${task} ${version}.`, requirements: "Allow extra memory.",
+    files, workflow: { nodes, links: [[1, 1, 0, 2, 0, "CLIP"]], version: 0.4 },
+  };
+}
+const fixtures = ["create", "edit", "video"].flatMap(task => [1, 2, 3].map(i => fixture(task, i)));
+const guided = fixtures[2];
+const original = app.extension;
+const fixtureHooks = registerHooks({
+  load(url, context, next) {
+    const result = next(url, context);
+    if (!url.endsWith("models.js?fixtures") && !url.endsWith("models.js?empty")) return result;
+    const data = url.endsWith("?empty") ? [{ ...guided, files: [] }] : fixtures;
+    return {
+      format: "module", shortCircuit: true,
+      source: result.source.toString().replace('JSON.parse("[]")',
+        () => `JSON.parse(${JSON.stringify(JSON.stringify(data))})`),
+    };
+  },
+});
+await import("../colab/extension/web/models.js?fixtures");
+const guidedExtension = app.extension;
+await import("../colab/extension/web/models.js?empty");
+const emptyExtension = app.extension;
+// Extract text, never execute a notebook cell. Use the actual distributed
+// module with just the two frontend imports intercepted as above.
+const embedded = execFileSync(process.env.PYTHON || "python3", ["-B", "-c", `
+import ast, json, sys
+cell = json.load(sys.stdin)["cells"][-1]
+tree = ast.parse("".join(cell["source"]))
+files, = [ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.Assign)
+          and getattr(n.targets[0], "id", None) == "EXTENSION_FILES"]
+sys.stdout.buffer.write(files["web/models.js"].encode())
+`], { input: readFileSync(new URL("../ComfyUI.ipynb", import.meta.url)), timeout: 10000 });
+await import("data:text/javascript;base64," + embedded.toString("base64"));
+const publicExtension = app.extension;
+app.extension = original;
+fixtureHooks.deregister();
+hooks.deregister();
 
 function fakeApi(...replies) {
   const calls = [];
@@ -100,7 +156,7 @@ test("send nothing for an unsafe link, an extra field or a missing folder", asyn
     undefined, { url }, { ...direct, type: "../vae" }, { ...entry, extra: "forbidden" },
     { ...entry, size: Number.MAX_SAFE_INTEGER + 1 },
     { ...entry, repo: "other/a/../b" }, { ...entry, file: "a%2fb.safetensors" },
-    ...[url + "?a=b", url + "#x", url.replace(".co/", ".co.invalid/"),
+    ...[url + "?a=b", url + "?download=true", url + "#x", url.replace(".co/", ".co.invalid/"),
       url.replace("https://", "https://x@"), url.replace("/resolve/", "/blob/"),
       url.replace("/batch/", "/../")].map(url => ({ ...direct, url })),
   ]) {
@@ -228,7 +284,11 @@ class Element extends EventTarget {
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
 async function openPanel(t, ...replies) {
-  assert.equal(typeof app.extension?.setup, "function");
+  return renderPanel(t, original, replies);
+}
+
+async function renderPanel(t, extension, replies) {
+  assert.equal(typeof extension?.setup, "function");
   const host = new Element("host");
   const client = fakeApi(...replies);
   api.fetchApi = client.fetchApi;
@@ -239,9 +299,10 @@ async function openPanel(t, ...replies) {
     command: { execute(id) { calls.push(id); return true; } },
   };
   app.refreshComboInNodes = () => false;
-  await app.extension.setup();
+  await extension.setup();
   t.after(() => {
     tab?.destroy();
+    delete app.loadGraphData;
     delete globalThis.document;
   });
   assert.equal(tab.type, "custom");
@@ -388,6 +449,47 @@ test("catalog failure keeps a transfer detected on reopening locked", async t =>
   assert.deepEqual(calls, ["Comfy.RefreshNodeDefinitions"]);
 });
 
+for (const action of ["resolve", "blob"]) {
+  for (const suffix of ["", "?download=true"]) {
+    test("manual field normalizes only /" + action + "/" + suffix, async t => {
+      const { host, client } = await openPanel(t, idle, { size: 12 }, accept, forRequest(done));
+      const input = host.all("input").find(i => i.type === "url");
+      const canonical = url.replace("main", "a".repeat(40)).replace("batch", "blob");
+      input.fire("input", canonical.replace("/resolve/", "/" + action + "/") + suffix);
+      host.all("select")[0].fire("change", "vae");
+      assert.equal(client.calls.length, 1);
+      host.button("Check size").fire("click");
+      await flush();
+      host.button("Install").fire("click");
+      await flush();
+      for (const call of client.calls.filter(c => c.body)) {
+        assert.deepEqual(JSON.parse(call.body).entry, { ...direct, url: canonical });
+      }
+      assert.equal(client.calls.length, 4);
+    });
+  }
+}
+
+test("manual field never sends unsafe URLs or credentials", async t => {
+  const { host, client } = await openPanel(t, idle);
+  host.all("select")[0].fire("change", "vae");
+  const input = host.all("input").find(i => i.type === "url");
+  for (const value of [
+    ...["?", "?download=True", "?download=true&x=y", "?download=true?download=true",
+      "#", "?download=true#x", "?token=private"].map(s => url + s),
+    url.replace("https://", "https://user:pass@"), url.replace(".co/", ".co.evil/"),
+    url.replace(".co/", ".co:443/"), url.replace("main", "hf_123456789012345"),
+    url.replace("main", "hf_secret"),
+    url.replace("/resolve/", "/tree/"), url.replace("batch", "%2e%2e"),
+  ]) {
+    input.fire("input", value);
+    assert.match(host.visible, /Invalid link/);
+    assert.equal(host.all("a").length, 0);
+    assert.ok(!host.all("button").some(b => ["Check size", "Install"].includes(b.text)));
+  }
+  assert.equal(client.calls.length, 1);
+});
+
 test("direct links still work without the catalog and require an explicit folder", async t => {
   const { host, client, calls } = await openPanel(t, idle,
     Response.json({ error: "Catalog unavailable." }, { status: 502 }),
@@ -401,7 +503,7 @@ test("direct links still work without the catalog and require an explicit folder
   assert.match(host.visible, /File link/);
   assert.match(host.visible, /Folder \(required\)/);
   const input = host.all("input").find(i => i.type === "url");
-  for (const suffix of ["?x=y", "?download=true"]) {
+  for (const suffix of ["?x=y", "?download=true&token=x"]) {
     input.fire("input", url + suffix);
     assert.equal(input.value, "");
     assert.equal(host.all("a").length, 0);
@@ -805,4 +907,387 @@ test("poll early blocks quickly, return to normal intervals and stop when the co
   await flush();
   assert.match(transferDetails(host).visible, /21%/);
   assert.equal(calls.length, 1);
+});
+
+function choose(host, task = "Create image", preset = guided) {
+  host.button(task).fire("click");
+  host.button(preset.name).fire("click");
+}
+
+async function openGuided(t, ...replies) {
+  const panel = await renderPanel(t, guidedExtension, [{ ...idle, selection: [entry] }, ...replies]);
+  choose(panel.host);
+  return panel;
+}
+
+function submitted(job) {
+  return forRequest({ ...accepted, job }, -1, 202);
+}
+
+function completed(job) {
+  return forRequest({ ...done, job });
+}
+
+for (const selection of [[], [entry]]) {
+  test("all nine distributed choices with " + (selection.length ? "a prepared file" : "no selection"), async t => {
+    const groups = [
+      ["Create image", "create", ["sdxl", "flux-schnell", "qwen-image"]],
+      ["Edit image", "edit", ["flux2-klein-4b", "qwen-image-edit-2509", "sdxl"]],
+      ["Make video", "video", ["wan-2-2-5b", "ltx-2b", "svd-xt"]],
+    ].map(([label, task, slugs]) => [label, slugs.map(slug =>
+      JSON.parse(readFileSync(new URL(`../presets/${task}/${task}-${slug}.json`, import.meta.url))))]);
+    const files = groups.flatMap(([, choices]) => choices.flatMap(p => p.files));
+    const types = [...new Set(files.map(f => f.type))];
+    const replies = files.flatMap((_, i) => [submitted(i + 1), completed(i + 1)]);
+    const { host, calls, client } = await renderPanel(t, publicExtension, [{ ...idle, types, selection }, ...replies]);
+    assert.equal(client.calls.length, 1);
+    assert.equal(host.visible.includes(entry.file), !!selection.length);
+    const opened = [];
+    app.loadGraphData = async (...args) => { opened.push(args); return true; };
+    for (const [label, choices] of groups) {
+      host.button(label).fire("click");
+      const versions = host.all("div").find(el => el.className === "controls versions");
+      assert.deepEqual(versions.all("button").map(b => b.text), choices.map(p => p.name));
+      for (const choice of choices) {
+        host.button(choice.name).fire("click");
+        const card = host.all("article")[0];
+        const bytes = choice.files.reduce((sum, f) => sum + f.size, 0);
+        assert.ok(card.visible.includes(bytes.toLocaleString("en-US") + " bytes"));
+        assert.deepEqual(card.all("a").map(a => a.href),
+          [...new Set(choice.files.map(f => "https://huggingface.co/" + f.repo))]);
+        const before = posted(client.calls).length;
+        card.button("Install all files").fire("click");
+        await flush();
+        assert.deepEqual(posted(client.calls).slice(before).map(p => p.entry), choice.files);
+        card.button("Open workflow").fire("click");
+        await flush();
+        assert.deepEqual(opened.at(-1), [choice.workflow, true, true, null]);
+      }
+    }
+    assert.equal(opened.length, 9);
+    assert.equal(calls.length, 9);
+    assert.deepEqual(posted(client.calls).map(p => p.entry), files);
+  });
+}
+
+test("a server back at idle invalidates verified files before retrying a paused installation", async t => {
+  const { host, client, calls, tab } = await openGuided(t,
+    accept, completed(17), submitted(18), forRequest({ ...running, job: 18, status: "error" }),
+    idle, submitted(1), completed(1), submitted(2), completed(2), submitted(3), completed(3));
+  host.button("Install all files").fire("click");
+  await flush();
+  assert.ok(host.button("Resume installation"));
+  tab.destroy();
+  tab.render(host);
+  await flush();
+  assert.match(host.visible, /session.*check.*again/i);
+  host.button("Install all files").fire("click");
+  await flush();
+  assert.deepEqual(posted(client.calls).slice(2).map(p => p.entry), guided.files);
+  assert.equal(calls.length, 1);
+});
+
+test("reopening during the POST pauses the queue even if the request succeeds", async t => {
+  const pending = Promise.withResolvers();
+  const { host, client, calls, tab } = await openGuided(t, pending.promise, completed(17));
+  host.button("Install all files").fire("click");
+  tab.destroy();
+  tab.render(host);
+  assert.equal(host.all("fieldset")[0].disabled, true);
+  pending.resolve(accept);
+  await flush();
+  assert.equal(posted(client.calls).length, 1);
+  assert.equal(calls.length, 0);
+  assert.match(host.visible, /1 of 3 files verified/i);
+});
+
+test("a changed request mid-poll pauses the queue even if the original reappears", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { host, client, calls } = await openGuided(t, accept, forRequest(running), done, completed(17));
+  host.button("Install all files").fire("click");
+  await flush();
+  t.mock.timers.tick(500);
+  await flush();
+  assert.match(host.visible, /transfer changed/);
+  host.button("Resume tracking").fire("click");
+  await flush();
+  assert.equal(posted(client.calls).length, 1);
+  assert.equal(calls.length, 0);
+  assert.match(host.visible, /1 of 3 files verified/i);
+});
+
+test("the last refresh can fall back once and earlier Drive warnings stay visible", async t => {
+  const { host, client, calls } = await openGuided(t,
+    accept, forRequest({ ...done, message: "Local file verified. Drive backup failed." }),
+    submitted(18), completed(18), submitted(19), completed(19));
+  app.extensionManager.command.execute = async id => { calls.push(id); return false; };
+  app.refreshComboInNodes = async () => { calls.push("fallback"); return true; };
+  host.button("Install all files").fire("click");
+  await flush();
+  assert.deepEqual(calls, ["Comfy.RefreshNodeDefinitions", "fallback"]);
+  assert.match(host.visible, /File 1.*Drive backup failed/);
+  assert.deepEqual(posted(client.calls).map(p => p.entry), guided.files);
+  assert.match(host.visible, /3 of 3 files verified.*Lists refreshed/);
+});
+
+test("never offer an incomplete alternative when the server lacks a required folder", async t => {
+  const { host, client } = await renderPanel(t, guidedExtension, [{ ...idle, types: ["checkpoints"] }]);
+  choose(host);
+  assert.match(host.visible, /Required files unavailable/);
+  assert.doesNotMatch(host.visible, /Install all files|Open workflow/);
+  assert.equal(client.calls.length, 1);
+});
+
+test("prepared selection is visible even without presets or private files, before advanced options", async t => {
+  const { host, client } = await openPanel(t, idle);
+  assert.match(host.visible, /Prepared selection.*agent.*Direct Hugging Face link.*catalog/is);
+  assert.doesNotMatch(host.visible, /Create image|Install all files/);
+  for (const title of ["Direct Hugging Face link", "ComfyUI-Manager catalog"]) {
+    const details = host.all("details").find(el => el.all("summary")[0].text.includes(title));
+    assert.ok(details && !details.open);
+  }
+  assert.equal(client.calls.length, 1);
+});
+
+test("an empty file list cannot start a transfer, open a substitute or claim success", async t => {
+  const { host, calls, client } = await renderPanel(t, emptyExtension, [idle]);
+  choose(host);
+  assert.match(host.visible, /Required files unavailable/);
+  assert.doesNotMatch(host.visible, /Install all files|Open workflow|verified/);
+  assert.equal(client.calls.length, 1);
+  assert.equal(calls.length, 0);
+});
+
+test("a single-file version uses only its own file and keeps the refresh retry separate", async t => {
+  const { host, client, calls } = await openGuided(t, accept, completed(17));
+  choose(host, "Edit image", fixtures[3]);
+  app.extensionManager.command.execute = async id => { calls.push(id); };
+  host.button("Install all files").fire("click");
+  await flush();
+  assert.match(host.visible, /File verified.*without confirmation/i);
+  host.button("Refresh lists").fire("click");
+  await flush();
+  assert.deepEqual(posted(client.calls).map(p => p.entry), fixtures[3].files);
+  assert.deepEqual(calls, Array(2).fill("Comfy.RefreshNodeDefinitions"));
+});
+
+test("choose one use and one version explicitly, see inputs, space and terms before any transfer", async t => {
+  const { host, client } = await renderPanel(t, guidedExtension, [idle]);
+  assert.match(host.visible, /Create image.*Edit image.*Make video.*Prepared selection/);
+  assert.doesNotMatch(host.visible, /Example|Open workflow/);
+  for (const [i, task] of ["Create image", "Edit image", "Make video"].entries()) {
+    host.button(task).fire("click");
+    assert.equal(host.all("button").filter(b => b.text.includes("Example")).length, 3);
+    assert.doesNotMatch(host.visible, /Open workflow|Install all files/);
+    const preset = fixtures[i * 3 + 2];
+    host.button(preset.name).fire("click");
+    assert.ok(host.visible.includes(preset.description));
+    assert.ok(host.visible.includes(preset.requirements));
+    assert.match(host.visible, [/Start with text/i, /Start with an image and text/i, /Start with an image\./i][i]);
+    assert.match(host.visible, /37,038 bytes/);
+    assert.match(host.visible, /4 KiB free/);
+    assert.match(host.visible, /4 MiB/);
+    assert.match(host.visible, /exceeds free disk space/i);
+    assert.match(host.visible, /license.*Install all files.*Open workflow/i);
+    assert.deepEqual(host.all("a").map(a => a.href),
+      [entry.repo, "neutral-example/component"].map(repo => "https://huggingface.co/" + repo));
+  }
+  assert.deepEqual(client.calls.map(c => c.path), ["/atelier/models/state"]);
+});
+
+test("one explicit click installs the exact entries serially with one final refresh", async t => {
+  const wait = Promise.withResolvers();
+  const { host, calls, client, tab } = await openGuided(t,
+    submitted(17), completed(17), submitted(18), wait.promise, submitted(19), completed(19), completed(19));
+  const start = host.button("Install all files");
+  start.fire("click");
+  start.fire("click");
+  await flush();
+  assert.match(host.visible, /File 2 of 3/i);
+  assert.equal(calls.length, 0);
+  assert.equal(host.all("fieldset")[0].disabled, true);
+  for (const label of ["Check size", "Install", "Show catalog", "Open workflow", "Edit image"]) {
+    host.button(label).fire("click");
+  }
+  await flush();
+  assert.equal(client.calls.length, 5);
+  wait.resolve(completed(18));
+  await flush();
+  start.fire("click", undefined, 2);
+  assert.deepEqual(posted(client.calls).map(p => p.entry), guided.files);
+  assert.equal(new Set(posted(client.calls).map(p => p.request_id)).size, 3);
+  assert.match(host.visible, /3 of 3 files verified/i);
+  tab.destroy();
+  tab.render(host);
+  await flush();
+  assert.equal(host.all("fieldset")[0].disabled, false);
+  assert.deepEqual(calls, ["Comfy.RefreshNodeDefinitions"]);
+  assert.equal(client.calls.length, 8);
+});
+
+for (const manual of ["Check size", "Install"]) {
+  test("a pending " + manual + " prevents a guided transfer", async t => {
+    const pending = Promise.withResolvers();
+    const { host, client } = await openGuided(t, pending.promise);
+    host.button(manual).fire("click");
+    host.button("Install all files").fire("click");
+    assert.equal(client.calls.length, 2);
+    pending.resolve(Response.json({ error: "Denied." }, { status: 403 }));
+    await flush();
+    assert.equal(host.all("fieldset")[0].disabled, false);
+  });
+}
+
+for (const refused of [false, true]) {
+  test("retry only the failed component and the rest after " + (refused ? "403" : "transfer error"), async t => {
+    const failure = refused ? [Response.json({ error: "Access denied." }, { status: 403 })]
+      : [submitted(18), forRequest({ ...running, job: 18, status: "error", message: "Disk full.", events: [block] })];
+    const { host, calls, client, tab } = await openGuided(t,
+      submitted(17), completed(17), ...failure, refused ? forRequest(done, 0) : failure[1],
+      refused ? forRequest(done, 0) : failure[1],
+      submitted(19), completed(19), submitted(20), completed(20));
+    host.button("Install all files").fire("click");
+    await flush();
+    tab.destroy();
+    tab.render(host);
+    await flush();
+    assert.equal(posted(client.calls).length, 2);
+    assert.equal(calls.length, 0);
+    assert.match(host.visible, /File 2 of 3/i);
+    assert.match(host.visible, refused ? /Access denied/ : /Disk full/);
+    if (!refused) assert.match(transferDetails(host).visible, /21%/);
+    host.button("Resume installation").fire("click");
+    await flush();
+    assert.deepEqual(posted(client.calls).map(p => p.entry), guided.files.toSpliced(1, 0, guided.files[1]));
+    assert.equal(calls.length, 1);
+  });
+}
+
+for (const phase of ["lost POST", "lost state", "wrong job", "wrong ID", "409", "idle"]) {
+  test(phase + " never authorizes another file or a premature refresh", async t => {
+    const replies = {
+      "lost POST": [new Error(), completed(17)],
+      "lost state": [accept, new Error(), completed(17)],
+      "wrong job": [accept, completed(18)],
+      "wrong ID": [accept, done],
+      "409": [Response.json({ error: "Busy" }, { status: 409 }), done],
+      idle: [accept, idle],
+    };
+    const { host, client, calls } = await openGuided(t, ...replies[phase]);
+    host.button("Install all files").fire("click");
+    await flush();
+    assert.match(host.visible, /unconfirmed/i);
+    if (host.all("fieldset")[0].disabled) {
+      host.button("Resume tracking").fire("click");
+      await flush();
+    }
+    assert.equal(posted(client.calls).length, 1);
+    assert.equal(client.calls.length, 1 + replies[phase].length);
+    assert.equal(calls.length, 0);
+    assert.equal(host.all("fieldset")[0].disabled, false);
+    if (phase.startsWith("lost")) assert.match(host.visible, /1 of 3 files verified/i);
+    else assert.doesNotMatch(host.visible, /files verified/i);
+  });
+}
+
+for (const phase of ["posting", "polling", "stop", "detached"]) {
+  test("pause while " + phase + " and continue only by explicit request", async t => {
+    const pending = Promise.withResolvers();
+    const replies = phase === "posting" ? [pending.promise, completed(17)]
+      : [accept, pending.promise, ...(phase === "stop" ? [] : [completed(17)])];
+    const { host, client, calls, tab } = await openGuided(t, ...replies, completed(17),
+      submitted(18), completed(18), submitted(19), completed(19));
+    host.button("Install all files").fire("click");
+    await flush();
+    if (phase === "stop") host.button("Stop after this file").fire("click");
+    else if (phase === "detached") host.replaceChildren();
+    else tab.destroy();
+    pending.resolve(phase === "posting" ? accept : completed(17));
+    await flush();
+    if (phase !== "stop") tab.render(host);
+    await flush();
+    assert.equal(posted(client.calls).length, 1);
+    assert.equal(calls.length, 0);
+    assert.match(host.visible, /1 of 3 files verified/i);
+    host.button("Resume installation").fire("click");
+    await flush();
+    assert.deepEqual(posted(client.calls).map(p => p.entry), guided.files);
+    assert.equal(calls.length, 1);
+  });
+}
+
+for (const [label, changed] of [
+  ["idle", idle], ["reused job", done], ["job went backwards", completed(2)],
+  ["another request", { ...done, job: 19 }],
+  ["another server", forRequest({ ...done, session_id: "3".repeat(32) })],
+]) {
+  test("resume rechecks the full set after " + label, async t => {
+    const { host, client, calls } = await openGuided(t, accept, completed(17), changed,
+      submitted(20), completed(20), submitted(21), completed(21), submitted(22), completed(22));
+    host.button("Install all files").fire("click");
+    host.button("Stop after this file").fire("click");
+    await flush();
+    assert.match(host.visible, /clos.*sidebar.*paus.*Resume installation/i);
+    host.button("Resume installation").fire("click");
+    await flush();
+    assert.ok(client.calls[3].path.endsWith("/state"));
+    assert.deepEqual(posted(client.calls).slice(1).map(p => p.entry), guided.files);
+    assert.equal(calls.length, 1);
+  });
+}
+
+test("closing while checking a paused installation cancels the continuation", async t => {
+  const pending = Promise.withResolvers();
+  const { host, client, calls, tab } = await openGuided(t, accept, completed(17), pending.promise);
+  host.button("Install all files").fire("click");
+  host.button("Stop after this file").fire("click");
+  await flush();
+  host.button("Resume installation").fire("click");
+  tab.destroy();
+  pending.resolve(completed(17));
+  await flush();
+  assert.equal(posted(client.calls).length, 1);
+  assert.equal(calls.length, 0);
+});
+
+test("restarting between files cannot turn the last file into a complete installation", async t => {
+  const { host, client, calls } = await openGuided(t, accept, completed(17),
+    submitted(18), completed(18), submitted(19), forRequest({ ...done, job: 19, session_id: "2".repeat(32) }));
+  host.button("Install all files").fire("click");
+  await flush();
+  assert.equal(posted(client.calls).length, 3);
+  assert.equal(calls.length, 0);
+  assert.doesNotMatch(host.visible, /3 of 3 files verified|Verify installation/i);
+  assert.ok(host.button("Install all files"));
+});
+
+test("open a fresh exact graph in a new tab, even before installation, without running it", async t => {
+  const { host, client, calls } = await openGuided(t);
+  const loaded = [];
+  app.loadGraphData = async (...args) => { loaded.push(args); return {}; };
+  for (const [task, preset] of [["Create image", guided], ["Edit image", fixtures[4]], ["Make video", fixtures[6]]]) {
+    choose(host, task, preset);
+    const open = host.button("Open workflow");
+    open.fire("click");
+    open.fire("click");
+    await flush();
+    assert.deepEqual(loaded.at(-1), [preset.workflow, true, true, null]);
+    loaded.at(-1)[0].nodes[0].widgets_values[0] = "changed";
+    open.fire("click");
+    await flush();
+    assert.deepEqual(loaded.at(-1)[0], preset.workflow);
+    assert.match(host.visible, /check.*model.*before.*Run/i);
+    assert.match(host.visible, /tab inside ComfyUI/i);
+  }
+  assert.equal(loaded.length, 6);
+  assert.equal(calls.length, 0);
+  assert.equal(client.calls.length, 1);
+  for (const failure of [async () => false, async () => undefined, async () => { throw Error(url); }, undefined]) {
+    app.loadGraphData = failure;
+    host.button("Open workflow").fire("click");
+    await flush();
+    assert.match(host.visible, /could not open/i);
+    assert.doesNotMatch(host.visible, /https:/);
+    assert.equal(host.all("fieldset")[0].disabled, false);
+  }
 });
