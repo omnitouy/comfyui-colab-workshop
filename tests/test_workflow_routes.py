@@ -135,12 +135,14 @@ def test_workflow_rejects_linked_and_special_files(exercise, users):
 
 
 @pytest.mark.parametrize("traverse_only", [True, False])
-def test_workflow_traversal_and_bounded_short_reads(exercise, users, monkeypatch, traverse_only):
+def test_workflow_traversal_and_bounded_short_reads(exercise, users, monkeypatch, tmp_path,
+                                                    traverse_only):
     async def scenario(client, module):
         path = users(module) / "default/workflows" / NAME
         original_open, original_read = os.open, os.read
         directories, reads = [], []
         search = getattr(os, "O_PATH", os.O_RDONLY)
+        parents = len(tmp_path.parent.parts)
 
         def guarded_open(part, flags, *, dir_fd=None):
             assert flags & os.O_NOFOLLOW
@@ -148,6 +150,12 @@ def test_workflow_traversal_and_bounded_short_reads(exercise, users, monkeypatch
                 directories.append(part)
                 if traverse_only and search and not flags & search:
                     raise PermissionError("Traversal only")
+                expected = search if traverse_only else os.O_RDONLY
+                assert flags == expected | os.O_DIRECTORY | os.O_NOFOLLOW
+                # A sandbox may refuse to list the parents of the test folder, such as "/".
+                # Open only those for search, after checking the route's own arguments.
+                if len(directories) <= parents:
+                    flags |= search
             else:
                 assert part == NAME and not flags & search
             return original_open(part, flags, dir_fd=dir_fd)

@@ -32,7 +32,8 @@ function fromLink(url) {
 // validator, server and manifests still require a canonical /resolve/ URL.
 function copiedLink(value) {
   const raw = value.trim().replace(/\?download=true$/, "");
-  if (/\bhf_/i.test(raw)) return null;
+  // Only a file name may start with hf_. fromLink still refuses token-like ones.
+  if (/\bhf_/i.test(raw.slice(0, raw.lastIndexOf("/")))) return null;
   const canonical = raw.replace(/^(https:\/\/huggingface\.co\/[^/]+\/[^/]+\/)blob\//, "$1resolve/");
   return fromLink(canonical) ? canonical : null;
 }

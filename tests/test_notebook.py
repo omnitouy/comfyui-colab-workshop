@@ -128,6 +128,10 @@ def test_guides_and_public_links():
     assert readme.index("Before you start") < readme.index(colab) < readme.index("## Keep an AI assistant")
     assert "git clone " + base + ".git" in readme
     assert "https://raw.githubusercontent.com/omnitouy/comfyui-colab-workshop/main/ComfyUI.ipynb" in readme
+    before = readme.split("## Keep an AI assistant")[0]
+    assert "**Settings → Subscription**" in before and "Free trials don’t qualify" in before
+    steps = readme.split("## Your first image")[1]
+    assert "close the sidebar" in steps and "`.` for **Fit View**" in steps
     for path in ("README.md", "README-AGENTS.md", "GUIDE.md", "colab/guide.md"):
         source = (ROOT / path).read_text()
         start = source[:1550]
@@ -149,6 +153,19 @@ def test_guides_and_public_links():
             if anchor:
                 headings = re.findall(r"^#+ (.+)$", target.read_text(), re.M)
                 assert anchor in {re.sub(r"[^\w -]", "", h.lower()).replace(" ", "-") for h in headings}, link
+
+
+def test_first_cell_leads_with_the_run_button():
+    # The notebook copy alone must be enough to find the button and start.
+    guide = (ROOT / "colab/guide.md").read_text()
+    intro = guide.split("\n## ", 1)[0]
+    assert "scroll to the code cell below and click ▶ beside **Show workshop controls**" in intro
+    assert len(guide.split()) < 600  # Keep the cell short and send details to the guide.
+    assert "https://github.com/omnitouy/comfyui-colab-workshop/blob/main/GUIDE.md)" in guide
+    for cue in ("Free trials don’t qualify", "split screen", "Never share", "Cloudflare codes",
+                "private data", "unredacted logs", "Resume installation", "Save Image",
+                "## Troubleshooting"):
+        assert cue in guide, cue
 
 
 def test_reproducible_public_notebook(project):

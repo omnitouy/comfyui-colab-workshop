@@ -4,7 +4,7 @@ Create an image, edit a picture or make a short video.
 
 ## Before you start
 
-This workshop takes a few manual steps in Colab and ComfyUI. It isn’t a ready-to-use app. You need compute included in an eligible paid Colab or Google AI plan and a **positive compute unit balance**. Preparation can use units. No GPU or session length is guaranteed. [Colab FAQ](https://research.google.com/colaboratory/faq.html)
+This workshop takes a few manual steps in Colab and ComfyUI. It isn’t a ready-to-use app. You need compute included in an eligible paid Colab or Google AI plan and a **positive compute unit balance**. Check both under **Settings → Subscription**, on the account that holds the plan. Free trials don’t qualify. Preparation can use units. No GPU or session length is guaranteed. [Colab FAQ](https://research.google.com/colaboratory/faq.html)
 
 Allow time for dependencies, interface startup, model transfers from Hugging Face, Drive or your computer, verification and first load. A new runtime repeats setup. Start with one choice. SDXL Base transfers about **6.5 GiB** on disk. GPU memory (VRAM) is separate.
 
@@ -27,7 +27,7 @@ Keep session links, Cloudflare codes, tokens, private data and unredacted logs o
 2. Confirm eligibility and balance, then click **Start ComfyUI**. Wait for the embedded view. The optional [Cloudflare tab](GUIDE.md#optional-cloudflare-tab) stays off.
 3. Close **Get Started with a Template** if shown. Open **Atelier Models** with the left download arrow.
 4. Choose **Create image → SDXL Base 1.0**. Read **Model card, license and terms**. Click **Install all files** and wait for **File verified.**
-5. Click **Open workflow**. In the new ComfyUI tab, describe your image and click **Run**.
+5. Click **Open workflow**, then close the sidebar. If needed, click the canvas and press `.` for **Fit View**. Describe your image in the new ComfyUI tab and click **Run**.
 6. Right-click the preview, choose **Save Image** and check your download.
 7. Click **Stop ComfyUI**, then **Runtime → Disconnect and delete runtime** to release compute.
 

@@ -449,24 +449,28 @@ test("catalog failure keeps a transfer detected on reopening locked", async t =>
   assert.deepEqual(calls, ["Comfy.RefreshNodeDefinitions"]);
 });
 
-for (const action of ["resolve", "blob"]) {
-  for (const suffix of ["", "?download=true"]) {
-    test("manual field normalizes only /" + action + "/" + suffix, async t => {
-      const { host, client } = await openPanel(t, idle, { size: 12 }, accept, forRequest(done));
-      const input = host.all("input").find(i => i.type === "url");
-      const canonical = url.replace("main", "a".repeat(40)).replace("batch", "blob");
-      input.fire("input", canonical.replace("/resolve/", "/" + action + "/") + suffix);
-      host.all("select")[0].fire("change", "vae");
-      assert.equal(client.calls.length, 1);
-      host.button("Check size").fire("click");
-      await flush();
-      host.button("Install").fire("click");
-      await flush();
-      for (const call of client.calls.filter(c => c.body)) {
-        assert.deepEqual(JSON.parse(call.body).entry, { ...direct, url: canonical });
-      }
-      assert.equal(client.calls.length, 4);
-    });
+// A public file may itself be named hf_….
+for (const file of ["sample.safetensors", "hf_model.safetensors"]) {
+  for (const action of ["resolve", "blob"]) {
+    for (const suffix of ["", "?download=true"]) {
+      test("manual field normalizes only /" + action + "/" + suffix + " for " + file, async t => {
+        const { host, client } = await openPanel(t, idle, { size: 12 }, accept, forRequest(done));
+        const input = host.all("input").find(i => i.type === "url");
+        const canonical = url.replace("main", "a".repeat(40)).replace("batch", "blob")
+          .replace("sample.safetensors", file);
+        input.fire("input", canonical.replace("/resolve/", "/" + action + "/") + suffix);
+        host.all("select")[0].fire("change", "vae");
+        assert.equal(client.calls.length, 1);
+        host.button("Check size").fire("click");
+        await flush();
+        host.button("Install").fire("click");
+        await flush();
+        for (const call of client.calls.filter(c => c.body)) {
+          assert.deepEqual(JSON.parse(call.body).entry, { ...direct, url: canonical });
+        }
+        assert.equal(client.calls.length, 4);
+      });
+    }
   }
 }
 
@@ -481,11 +485,19 @@ test("manual field never sends unsafe URLs or credentials", async t => {
     url.replace(".co/", ".co:443/"), url.replace("main", "hf_123456789012345"),
     url.replace("main", "hf_secret"),
     url.replace("/resolve/", "/tree/"), url.replace("batch", "%2e%2e"),
+    // Token-like file names stay refused. The hf_ prefix is only allowed in a file name.
+    ...["hf_" + "1".repeat(15), "hf_" + "Ab".repeat(17), "model-hf_" + "1".repeat(15)].flatMap(name => {
+      const link = url.replace("sample.safetensors", name + ".safetensors");
+      return [link, link.replace("/resolve/", "/blob/") + "?download=true"];
+    }),
+    url.replace("neutral-example", "hf_owner"), url.replace("sample-collection", "hf_repo"),
+    url.replace("batch", "hf_model.safetensors"),
   ]) {
     input.fire("input", value);
     assert.match(host.visible, /Invalid link/);
     assert.equal(host.all("a").length, 0);
     assert.ok(!host.all("button").some(b => ["Check size", "Install"].includes(b.text)));
+    if (value.includes("hf_")) assert.equal(input.value, "");
   }
   assert.equal(client.calls.length, 1);
 });
